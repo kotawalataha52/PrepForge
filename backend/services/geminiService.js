@@ -2,13 +2,22 @@ const { z } = require('zod');
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-const MODEL_FALLBACK_LIST = [
+const DEFAULT_MODEL_FALLBACK_LIST = [
   'gemini-flash-lite-latest',
   'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.0-flash-lite',
   'gemini-2.0-flash'
 ];
+
+function getModelFallbackList() {
+  const raw = process.env.GEMINI_MODELS;
+  if (!raw || !raw.trim()) {
+    return DEFAULT_MODEL_FALLBACK_LIST;
+  }
+  const models = raw.split(',').map((m) => m.trim()).filter(Boolean);
+  return models.length > 0 ? models : DEFAULT_MODEL_FALLBACK_LIST;
+}
 
 class AIUnavailableError extends Error {
   constructor(message = 'AI service is temporarily unavailable. Please try again shortly.', cause = null) {
@@ -290,10 +299,11 @@ async function callGemini({
   }
 
   const deadline = Date.now() + deadlineMs;
+  const modelList = getModelFallbackList();
   let lastError = null;
 
-  for (let i = 0; i < MODEL_FALLBACK_LIST.length; i++) {
-    const model = MODEL_FALLBACK_LIST[i];
+  for (let i = 0; i < modelList.length; i++) {
+    const model = modelList[i];
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       throw new AIUnavailableError('AI request timed out before completion.', lastError);
@@ -346,10 +356,14 @@ async function callGemini({
 
       if (!response.ok) {
         const errorText = await response.text().catch(() => '');
-        console.warn(`[Gemini API] Model ${model} returned status ${response.status}.`);
+        if (response.status === 404) {
+          console.warn(`[Gemini API] Model ${model} returned 404 (not found or retired). Update GEMINI_MODELS if needed.`);
+        } else {
+          console.warn(`[Gemini API] Model ${model} returned status ${response.status}.`);
+        }
         lastError = new Error(`Gemini [${model}] status ${response.status}: ${errorText}`);
 
-        if ((response.status === 429 || response.status >= 500) && i < MODEL_FALLBACK_LIST.length - 1) {
+        if ((response.status === 429 || response.status >= 500) && i < modelList.length - 1) {
           const remainingAfter = deadline - Date.now();
           const waitMs = Math.min(backoffBaseMs * (i + 1), Math.max(0, remainingAfter - 50));
           if (waitMs > 0) {
@@ -542,7 +556,7 @@ ${wrapUntrusted('RESUME_CONTEXT', systemContext)}
 
   let prompt;
   const summarySection = runningSummary
-    ? `EARLIER SESSION SUMMARY:\n${wrapUntrusted('SESSION_SUMMARY', runningSummary)}\n\n`
+    ? `TOPICS ALREADY COVERED:\n${wrapUntrusted('TOPICS_COVERED', runningSummary)}\n\n`
     : '';
 
   if (isFirstMessage) {

@@ -8,7 +8,6 @@ const InterviewFeedbackModal = ({ isOpen, feedbackData, onClose }) => {
   if (!isOpen || !feedbackData) return null;
 
   const score = feedbackData.score || 0;
-  const isGoodScore = score >= 70;
 
   return (
     <AnimatePresence>

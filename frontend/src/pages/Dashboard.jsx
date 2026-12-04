@@ -57,6 +57,10 @@ const Dashboard = () => {
   const [isConfigureModalOpen, setIsConfigureModalOpen] = useState(false);
   const [selectedInterviewForReview, setSelectedInterviewForReview] = useState(null);
   const [interviews, setInterviews] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loading, setLoading] = useState(true);
 
   // Auto-open modal if requested in URL query
@@ -77,8 +81,13 @@ const Dashboard = () => {
   useEffect(() => {
     const fetchHistory = async () => {
       try {
-        const res = await api.get('/interview/history?limit=20');
-        setInterviews(res.data?.data || []);
+        const res = await api.get('/interview/history?page=1&limit=20');
+        const list = res.data?.data || [];
+        const pagination = res.data?.pagination;
+        setInterviews(list);
+        setTotalCount(pagination?.total ?? list.length);
+        setPage(pagination?.page ?? 1);
+        setTotalPages(pagination?.totalPages ?? 1);
       } catch (err) {
         console.error("Failed fetching history", err);
       } finally {
@@ -87,6 +96,25 @@ const Dashboard = () => {
     };
     fetchHistory();
   }, []);
+
+  const handleLoadMore = async () => {
+    if (loadingMore || page >= totalPages) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = page + 1;
+      const res = await api.get(`/interview/history?page=${nextPage}&limit=20`);
+      const list = res.data?.data || [];
+      const pagination = res.data?.pagination;
+      setInterviews((prev) => [...prev, ...list]);
+      setTotalCount(pagination?.total ?? totalCount);
+      setPage(pagination?.page ?? nextPage);
+      setTotalPages(pagination?.totalPages ?? totalPages);
+    } catch (err) {
+      console.error('Failed loading more history', err);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   const handleSelectInterview = async (interview) => {
     setSelectedInterviewForReview(interview);
@@ -102,19 +130,16 @@ const Dashboard = () => {
     }
   };
 
-  const totalInterviews = interviews.length;
-  const completedInterviews = interviews.filter(i => i.score !== undefined && i.score !== null).length;
-  
-  const bestScore = totalInterviews > 0 
-    ? Math.max(...interviews.map(i => i.score || 0)) 
+  const totalInterviews = totalCount;
+  const completedInterviews = totalCount > 0 ? totalCount : interviews.filter(i => i.score !== undefined && i.score !== null).length;
+
+  const bestScore = interviews.length > 0
+    ? Math.max(...interviews.map(i => i.score || 0))
     : 0;
 
-  const avgScore = totalInterviews > 0 
-    ? Math.round(interviews.reduce((acc, cur) => acc + (cur.score || 0), 0) / totalInterviews) 
+  const avgScore = interviews.length > 0
+    ? Math.round(interviews.reduce((acc, cur) => acc + (cur.score || 0), 0) / interviews.length)
     : 0;
-
-  // Rating out of 10
-  const hireRating = totalInterviews > 0 ? (avgScore / 10).toFixed(1) : '0';
 
   const latestInterview = interviews.length > 0 ? interviews[0] : null;
 
@@ -206,7 +231,7 @@ const Dashboard = () => {
                   <h3 className="text-sm font-bold text-slate-900 tracking-tight">Score Trend & History</h3>
                 </div>
                 <span className="text-xs font-semibold text-slate-400">
-                  {interviews.length} Sessions
+                  {totalInterviews} Sessions
                 </span>
               </div>
 
@@ -268,7 +293,18 @@ const Dashboard = () => {
             </div>
 
             {interviews.length > 0 && (
-              <div className="pt-4 mt-5 border-t border-slate-100 flex justify-end">
+              <div className="pt-4 mt-5 border-t border-slate-100 flex items-center justify-between gap-3">
+                {page < totalPages ? (
+                  <button
+                    onClick={handleLoadMore}
+                    disabled={loadingMore}
+                    className="text-xs px-3 py-1.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold transition cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingMore ? 'Loading...' : 'Load more'}
+                  </button>
+                ) : (
+                  <span />
+                )}
                 <button
                   onClick={() => setIsConfigureModalOpen(true)}
                   className="text-xs text-blue-600 hover:text-blue-700 font-semibold flex items-center gap-1 cursor-pointer"

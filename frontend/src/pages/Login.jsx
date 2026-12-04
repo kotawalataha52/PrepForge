@@ -1,5 +1,5 @@
 import React, { useState, useContext, useEffect } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { AuthContext } from '../context/AuthContext';
 import { ArrowRight, Mail, Lock, AlertCircle } from 'lucide-react';
@@ -10,6 +10,8 @@ const Login = () => {
   const { login, user, error, clearError } = useContext(AuthContext);
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const sessionMessage = location.state?.message;
 
   useEffect(() => {
     if (user) {
@@ -54,14 +56,14 @@ const Login = () => {
             <p className="text-slate-500 text-xs md:text-sm mt-1">Sign in to resume your technical interview prep.</p>
           </div>
 
-          {error && (
+          {(error || sessionMessage) && (
             <motion.div 
               initial={{ opacity: 0, y: -6 }} 
               animate={{ opacity: 1, y: 0 }}
               className="mb-6 p-3.5 rounded-xl bg-rose-50 border border-rose-200 flex items-center gap-2.5 text-rose-700 text-xs"
             >
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <p>{error}</p>
+              <p>{error || sessionMessage}</p>
             </motion.div>
           )}
 

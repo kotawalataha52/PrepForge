@@ -16,9 +16,9 @@ import { ThemeProvider } from './context/ThemeContext';
 function App() {
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <SocketProvider>
-          <Router>
+      <Router>
+        <AuthProvider>
+          <SocketProvider>
             <Routes>
               {/* Default root starts at Login */}
               <Route path="/" element={<Navigate to="/login" replace />} />
@@ -92,9 +92,9 @@ function App() {
               {/* Catch-all fallback */}
               <Route path="*" element={<Navigate to="/login" replace />} />
             </Routes>
-          </Router>
-        </SocketProvider>
-      </AuthProvider>
+          </SocketProvider>
+        </AuthProvider>
+      </Router>
     </ThemeProvider>
   );
 }

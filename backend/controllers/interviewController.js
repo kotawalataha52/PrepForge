@@ -83,34 +83,50 @@ exports.uploadResume = async (req, res) => {
 // @route   POST /api/interview/finish
 // @access  Private
 exports.finishInterview = async (req, res) => {
+  const { interviewId } = req.body || {};
+
+  if (!interviewId || typeof interviewId !== 'string' || !mongoose.Types.ObjectId.isValid(interviewId)) {
+    return res.status(400).json({ success: false, message: 'Valid interviewId is required.' });
+  }
+
+  let claimedSession;
   try {
-    const { interviewId } = req.body || {};
+    claimedSession = await InterviewSession.findOneAndUpdate(
+      {
+        _id: interviewId,
+        user: req.user._id,
+        status: { $in: ['active', 'terminated'] }
+      },
+      { $set: { status: 'grading' } },
+      { returnDocument: 'before' }
+    );
 
-    if (!interviewId || typeof interviewId !== 'string' || !mongoose.Types.ObjectId.isValid(interviewId)) {
-      return res.status(400).json({ success: false, message: 'Valid interviewId is required.' });
+    if (!claimedSession) {
+      const existing = await InterviewSession.findById(interviewId).select('user status');
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Interview session not found.' });
+      }
+      if (existing.user.toString() !== req.user._id.toString()) {
+        return res.status(403).json({ success: false, message: 'Not authorized to finish this interview session.' });
+      }
+      return res.status(409).json({ success: false, message: 'Interview session is already grading or finished.' });
     }
+  } catch (claimErr) {
+    console.error('Finish Interview Claim Error:', claimErr);
+    return res.status(500).json({ success: false, message: 'Server error claiming the interview session.' });
+  }
 
-    const session = await InterviewSession.findById(interviewId);
-    if (!session) {
-      return res.status(404).json({ success: false, message: 'Interview session not found.' });
-    }
+  const originalStatus = claimedSession.status;
+  const isTerminated = originalStatus === 'terminated';
+  const transcript = Array.isArray(claimedSession.transcript) ? claimedSession.transcript : [];
 
-    if (session.user.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ success: false, message: 'Not authorized to finish this interview session.' });
-    }
+  if (transcript.length === 0 && !isTerminated) {
+    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: originalStatus } }).catch(() => {});
+    return res.status(400).json({ success: false, message: 'No interview transcript recorded for this session.' });
+  }
 
-    if (session.status === 'finished') {
-      return res.status(409).json({ success: false, message: 'Interview session has already been finished.' });
-    }
-
-    const isTerminated = session.status === 'terminated';
-    const transcript = Array.isArray(session.transcript) ? session.transcript : [];
-
-    if (transcript.length === 0 && !isTerminated) {
-      return res.status(400).json({ success: false, message: 'No interview transcript recorded for this session.' });
-    }
-
-    const evaluation = await gradeInterviewTranscript(session.role, transcript, { isTerminated });
+  try {
+    const evaluation = await gradeInterviewTranscript(claimedSession.role, transcript, { isTerminated });
 
     const persistedTranscript = transcript.map((item) => ({
       sender: item.sender === 'bot' ? 'bot' : 'user',
@@ -119,9 +135,9 @@ exports.finishInterview = async (req, res) => {
 
     const newInterview = await Interview.create({
       user: req.user._id,
-      session: session._id,
-      mockId: session._id.toString(),
-      role: session.role || 'General Software Engineer',
+      session: claimedSession._id,
+      mockId: claimedSession._id.toString(),
+      role: claimedSession.role || 'General Software Engineer',
       score: evaluation.score,
       feedback: evaluation.feedback,
       strengths: evaluation.strengths || [],
@@ -131,8 +147,7 @@ exports.finishInterview = async (req, res) => {
       transcript: persistedTranscript
     });
 
-    session.status = 'finished';
-    await session.save();
+    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: 'finished' } });
 
     return res.status(201).json({
       success: true,
@@ -140,6 +155,15 @@ exports.finishInterview = async (req, res) => {
     });
   } catch (error) {
     console.error('Finish Interview Error:', error);
+
+    if (error?.code === 11000) {
+      await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: 'finished' } }).catch(() => {});
+      return res.status(409).json({ success: false, message: 'Interview session has already been finished.' });
+    }
+
+    // Restore original status so the candidate can retry finishing later
+    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: originalStatus } }).catch(() => {});
+
     if (error instanceof AIUnavailableError || error?.statusCode === 503) {
       return res.status(503).json({
         success: false,

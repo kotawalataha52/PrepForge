@@ -1,12 +1,16 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { io } from 'socket.io-client';
 import { AuthContext } from './AuthContext';
 
 export const SocketContext = createContext();
 
 export const SocketProvider = ({ children }) => {
-  const { user, token } = useContext(AuthContext);
+  const { user, token, logout } = useContext(AuthContext);
+  const navigate = useNavigate();
   const [socket, setSocket] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [connectionError, setConnectionError] = useState(null);
 
   useEffect(() => {
     if (!user || !token) {
@@ -19,18 +23,46 @@ export const SocketProvider = ({ children }) => {
       auth: { token }
     });
 
-    const handleConnect = () => setSocket(newSocket);
+    const handleConnect = () => {
+      setSocket(newSocket);
+      setConnected(true);
+      setConnectionError(null);
+    };
+
+    const handleDisconnect = () => {
+      setConnected(false);
+    };
+
+    const handleConnectError = (err) => {
+      const message = err?.message || 'Unable to connect to the interview server.';
+      setConnected(false);
+      setConnectionError(message);
+
+      if (message.includes('Authentication error')) {
+        logout();
+        navigate('/login', {
+          replace: true,
+          state: { message: 'Session expired. Please sign in again.' }
+        });
+      }
+    };
+
     newSocket.on('connect', handleConnect);
+    newSocket.on('disconnect', handleDisconnect);
+    newSocket.on('connect_error', handleConnectError);
 
     return () => {
       newSocket.off('connect', handleConnect);
+      newSocket.off('disconnect', handleDisconnect);
+      newSocket.off('connect_error', handleConnectError);
       newSocket.close();
       setSocket(null);
+      setConnected(false);
     };
-  }, [user, token]);
+  }, [user, token, logout, navigate]);
 
   return (
-    <SocketContext.Provider value={{ socket }}>
+    <SocketContext.Provider value={{ socket, connected, connectionError }}>
       {children}
     </SocketContext.Provider>
   );

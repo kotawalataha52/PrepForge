@@ -63,4 +63,6 @@ const InterviewSchema = new Schema({
   transcript: [MessageSchema]
 }, { timestamps: true });
 
+InterviewSchema.index({ session: 1 }, { unique: true, sparse: true });
+
 module.exports = mongoose.model('Interview', InterviewSchema);

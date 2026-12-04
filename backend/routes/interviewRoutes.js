@@ -8,11 +8,14 @@ const {
 } = require('../controllers/interviewController');
 const { protect } = require('../middlewares/authMiddleware');
 
-const router = express.Router();
+module.exports = function createInterviewRoutes(aiLimiter) {
+  const router = express.Router();
+  const limitMiddleware = aiLimiter || ((req, res, next) => next());
 
-router.post('/upload-resume', protect, pdfUpload.single('resume'), uploadResume);
-router.post('/finish', protect, finishInterview);
-router.get('/history', protect, getHistory);
-router.get('/:id', protect, getInterviewById);
+  router.post('/upload-resume', protect, limitMiddleware, pdfUpload.single('resume'), uploadResume);
+  router.post('/finish', protect, limitMiddleware, finishInterview);
+  router.get('/history', protect, getHistory);
+  router.get('/:id', protect, getInterviewById);
 
-module.exports = router;
+  return router;
+};

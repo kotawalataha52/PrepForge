@@ -1,4 +1,4 @@
-import React, { createContext, useState, useEffect } from 'react';
+import React, { createContext, useState, useEffect, useCallback } from 'react';
 import api from '../utils/api';
 
 export const AuthContext = createContext();
@@ -18,6 +18,14 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  // Logout User
+  const logout = useCallback(() => {
+    sessionStorage.removeItem('token');
+    localStorage.removeItem('token');
+    setToken(null);
+    setUser(null);
+  }, []);
+
   useEffect(() => {
     // If there's a token in this tab session, load the user profile
     const loadUser = async () => {
@@ -36,7 +44,7 @@ export const AuthProvider = ({ children }) => {
     };
 
     loadUser();
-  }, [token]);
+  }, [token, logout]);
 
   // Register User
   const register = async (name, email, password) => {
@@ -67,14 +75,6 @@ export const AuthProvider = ({ children }) => {
       return false;
     }
   };
-
-  // Logout User
-  function logout() {
-    sessionStorage.removeItem('token');
-    localStorage.removeItem('token');
-    setToken(null);
-    setUser(null);
-  }
 
   const clearError = () => setError(null);
 

@@ -246,13 +246,14 @@ describe('Phase 3 - Socket Auth, Room Ownership, Validation & Throttling', () =>
     assert.equal(botReply.sender, 'bot');
     assert.match(botReply.text, /scale WebSockets/);
 
-    // Verify 12-turn cap + summary in prompt sent to Gemini
-    assert.match(capturedBotPrompt, /EARLIER SESSION SUMMARY/);
-    assert.match(capturedBotPrompt, /Turn 5 technical discussion content/);
-    assert.match(capturedBotPrompt, /Turn 16 technical discussion content/);
-    const historyMatches = capturedBotPrompt.match(/Turn \d+ technical discussion content/g) || [];
-    // Turns 1..4 are in summary (up to 120 chars each), Turns 5..16 are in recent history
-    assert.ok(historyMatches.length <= 16);
+    // Verify 12-message history cap + TOPICS ALREADY COVERED in prompt sent to Gemini
+    assert.match(capturedBotPrompt, /TOPICS ALREADY COVERED/);
+    const historyBlock = capturedBotPrompt.split('<UNTRUSTED_HISTORY>')[1].split('</UNTRUSTED_HISTORY>')[0];
+    assert.equal(historyBlock.includes('Turn 4 technical discussion content'), false);
+    assert.equal(historyBlock.includes('Turn 5 technical discussion content'), true);
+    assert.equal(historyBlock.includes('Turn 16 technical discussion content'), true);
+    const historyMatches = historyBlock.match(/Turn \d+ technical discussion content/g) || [];
+    assert.equal(historyMatches.length, 12);
 
     const updated = await InterviewSession.findById(session._id);
     assert.equal(updated.transcript.length, 18);

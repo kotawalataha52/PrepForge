@@ -9,26 +9,75 @@ const {
   classifyCandidateMessage
 } = require('./geminiService');
 
-const MAX_HISTORY_TURNS = 12;
+const MAX_HISTORY_MESSAGES = 12;
+const MAX_COVERED_TOPICS = 30;
 const MAX_MESSAGE_LENGTH = 4000;
 const WARN_STRIKE_THRESHOLD = 2;
 const TERMINATE_STRIKE_THRESHOLD = 4;
 
-function buildRunningSummary(overflowTurns) {
-  if (!Array.isArray(overflowTurns) || overflowTurns.length === 0) {
-    return '';
+/**
+ * Build a de-duplicated, oldest-first bounded list (max 30 lines) of topics/questions
+ * already asked by the interviewer, without making an extra LLM call.
+ */
+function buildCoveredTopicsList(transcript, existingSummary = '') {
+  const seen = new Set();
+  const topics = [];
+
+  const addLine = (raw) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    if (clean.startsWith('[CONDUCT WARNING') || clean.startsWith('[INTERVIEW TERMINATED')) {
+      return;
+    }
+    const line = clean.slice(0, 100);
+    if (!seen.has(line)) {
+      seen.add(line);
+      topics.push(line);
+    }
+  };
+
+  if (existingSummary) {
+    for (const line of String(existingSummary).split('\n')) {
+      if (topics.length >= MAX_COVERED_TOPICS) break;
+      addLine(line);
+    }
   }
-  const lines = overflowTurns.map((turn) => {
-    const speaker = turn.sender === 'bot' ? 'Q' : 'A';
-    const snippet = String(turn.text || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    return `${speaker}: ${snippet}`;
-  });
-  const joined = lines.join(' | ');
-  return joined.length > 1000 ? joined.slice(joined.length - 1000) : joined;
+
+  if (Array.isArray(transcript)) {
+    for (const turn of transcript) {
+      if (topics.length >= MAX_COVERED_TOPICS) break;
+      if (turn.sender === 'bot') {
+        addLine(turn.text);
+      }
+    }
+  }
+
+  return topics.slice(0, MAX_COVERED_TOPICS).join('\n');
 }
 
 const initSocket = (server, options = {}) => {
   const throttleMs = options.throttleMs ?? 1000;
+  const maxUserTurns = options.maxUserTurns ?? 40;
+  const maxUserMessages = options.maxUserMessages ?? 30;
+  const userWindowMs = options.userWindowMs ?? 5 * 60 * 1000;
+
+  // Per-session in-flight lock and per-user rolling rate-limit window
+  const inFlightSessions = new Set();
+  const userMessageTimestamps = new Map();
+
+  function checkAndRecordUserLimit(userId) {
+    const now = Date.now();
+    const cutoff = now - userWindowMs;
+    const existing = userMessageTimestamps.get(userId) || [];
+    const recent = existing.filter((ts) => ts > cutoff);
+    if (recent.length >= maxUserMessages) {
+      userMessageTimestamps.set(userId, recent);
+      return false;
+    }
+    recent.push(now);
+    userMessageTimestamps.set(userId, recent);
+    return true;
+  }
 
   const io = new Server(server, {
     cors: {
@@ -121,19 +170,30 @@ const initSocket = (server, options = {}) => {
         return;
       }
 
-      // Per-socket throttle (~1 message per second)
-      const now = Date.now();
-      if (throttleMs > 0 && socket.data.lastMessageAt && now - socket.data.lastMessageAt < throttleMs) {
-        const msg = 'You are sending messages too quickly. Please wait a second before retrying.';
+      // Per-session in-flight lock prevents concurrent processing races
+      if (inFlightSessions.has(roomId)) {
+        const msg = 'Please wait for the interviewer to respond.';
         socket.emit('bot_error', { message: msg, retryable: true });
         ack?.({ ok: false, error: msg });
         return;
       }
-      socket.data.lastMessageAt = now;
+
+      inFlightSessions.add(roomId);
 
       try {
+        // Per-socket throttle (~1 message per second)
+        const now = Date.now();
+        if (throttleMs > 0 && socket.data.lastMessageAt && now - socket.data.lastMessageAt < throttleMs) {
+          const msg = 'You are sending messages too quickly. Please wait a second before retrying.';
+          socket.emit('bot_error', { message: msg, retryable: true });
+          ack?.({ ok: false, error: msg });
+          return;
+        }
+        socket.data.lastMessageAt = now;
+
+        const userId = socket.user._id.toString();
         const session = await InterviewSession.findById(roomId);
-        if (!session || session.user.toString() !== socket.user._id.toString()) {
+        if (!session || session.user.toString() !== userId) {
           const msg = 'Not authorized for this interview session.';
           socket.emit('bot_error', { message: msg, retryable: false });
           ack?.({ ok: false, error: msg });
@@ -147,6 +207,23 @@ const initSocket = (server, options = {}) => {
           return;
         }
 
+        const priorTranscript = session.transcript || [];
+        const userTurnCount = priorTranscript.filter((m) => m.sender === 'user').length;
+        if (userTurnCount >= maxUserTurns) {
+          const msg = `Maximum turn limit (${maxUserTurns}) reached. Please finish the interview to view your results.`;
+          socket.emit('bot_error', { message: msg, retryable: false });
+          ack?.({ ok: false, error: msg });
+          return;
+        }
+
+        // Per-user rolling rate limit across all sockets
+        if (!checkAndRecordUserLimit(userId)) {
+          const msg = 'Rate limit exceeded for live interview messages. Please wait a few minutes before sending more.';
+          socket.emit('bot_error', { message: msg, retryable: true });
+          ack?.({ ok: false, error: msg });
+          return;
+        }
+
         io.to(roomId).emit('bot_typing', { isTyping: true });
 
         const userPrompt = isCode
@@ -154,105 +231,130 @@ const initSocket = (server, options = {}) => {
           : message.trim();
 
         const isCodeMessage = Boolean(isCode) || message.startsWith('[CODE_SUBMISSION');
-        const lastBotMessage = [...session.transcript].reverse().find((m) => m.sender === 'bot');
+        const lastBotMessage = [...priorTranscript].reverse().find((m) => m.sender === 'bot');
+        const recentHistory = priorTranscript.slice(-MAX_HISTORY_MESSAGES);
+        const topicsCovered = buildCoveredTopicsList(priorTranscript, session.summary);
+        const isFirstMessage = priorTranscript.length === 0;
+        const turnCount = userTurnCount + 1;
 
-        // Run fair Gemini conduct classifier ONLY on non-code messages
-        let isOffTopic = false;
-        let offTopicReason = '';
-        if (!isCodeMessage) {
-          const classification = await classifyCandidateMessage(
-            message.trim(),
-            lastBotMessage?.text || '',
-            session.role
+        let classification = { onTopic: true };
+        let generatedReply = '';
+
+        if (isCodeMessage) {
+          generatedReply = await getInterviewBotResponse(
+            userPrompt,
+            session.resumeContext,
+            isFirstMessage,
+            turnCount,
+            recentHistory,
+            topicsCovered
           );
-          if (classification && classification.onTopic === false) {
-            isOffTopic = true;
-            offTopicReason = classification.reason || 'Off-topic response';
-            session.strikes = (session.strikes || 0) + 1;
-          } else {
-            session.strikes = 0;
-          }
         } else {
-          session.strikes = 0;
+          const [classRes, replyRes] = await Promise.all([
+            classifyCandidateMessage(message.trim(), lastBotMessage?.text || '', session.role),
+            getInterviewBotResponse(
+              userPrompt,
+              session.resumeContext,
+              isFirstMessage,
+              turnCount,
+              recentHistory,
+              topicsCovered
+            )
+          ]);
+          classification = classRes;
+          generatedReply = replyRes;
         }
 
+        const isOffTopic = classification && classification.onTopic === false;
+        const offTopicReason = classification?.reason || 'Off-topic response';
+        const nextStrikes = isOffTopic ? (session.strikes || 0) + 1 : 0;
+
         // Terminate only after 4 consecutive clear off-topic turns
-        if (session.strikes >= TERMINATE_STRIKE_THRESHOLD) {
+        if (nextStrikes >= TERMINATE_STRIKE_THRESHOLD) {
           const terminationMsg =
             `[INTERVIEW TERMINATED]: This interview has been terminated after ${TERMINATE_STRIKE_THRESHOLD} consecutive off-topic turns. Your final score is 0/100.`;
 
-          session.status = 'terminated';
-          session.transcript.push({ sender: 'user', text: userPrompt, isCode: isCodeMessage, language });
-          session.transcript.push({ sender: 'bot', text: terminationMsg });
-          await session.save();
+          await InterviewSession.findOneAndUpdate(
+            { _id: roomId, status: 'active' },
+            {
+              $push: {
+                transcript: {
+                  $each: [
+                    { sender: 'user', text: userPrompt, isCode: isCodeMessage, language },
+                    { sender: 'bot', text: terminationMsg }
+                  ]
+                }
+              },
+              $set: {
+                strikes: nextStrikes,
+                status: 'terminated',
+                summary: topicsCovered
+              }
+            },
+            { returnDocument: 'after' }
+          );
 
           io.to(roomId).emit('bot_typing', { isTyping: false });
           io.to(roomId).emit('new_message', {
             sender: 'bot',
             text: terminationMsg,
             isTermination: true,
-            strikes: session.strikes
+            strikes: nextStrikes
           });
           io.to(roomId).emit('interview_terminated', {
             reason: offTopicReason || `Candidate reached ${TERMINATE_STRIKE_THRESHOLD} consecutive off-topic turns.`,
             score: 0,
             finalMessage: terminationMsg,
-            strikes: session.strikes
+            strikes: nextStrikes
           });
           ack?.({ ok: true, terminated: true });
           return;
         }
 
-        let botResponse = '';
-
-        // Warn at 2+ consecutive off-topic turns (and continue without terminating until 4)
-        if (isOffTopic && session.strikes >= WARN_STRIKE_THRESHOLD) {
-          const remaining = TERMINATE_STRIKE_THRESHOLD - session.strikes;
+        let botResponse = generatedReply;
+        if (isOffTopic && nextStrikes >= WARN_STRIKE_THRESHOLD) {
+          const remaining = TERMINATE_STRIKE_THRESHOLD - nextStrikes;
           botResponse =
-            `[CONDUCT WARNING (${session.strikes}/${TERMINATE_STRIKE_THRESHOLD})]: Please keep your responses focused on the technical interview (${offTopicReason}). ` +
+            `[CONDUCT WARNING (${nextStrikes}/${TERMINATE_STRIKE_THRESHOLD})]: Please keep your responses focused on the technical interview (${offTopicReason}). ` +
             `${remaining} more consecutive off-topic ${remaining === 1 ? 'turn' : 'turns'} will automatically end the session. Let's return to the technical problem—how would you approach it?`;
 
           io.to(roomId).emit('conduct_warning', {
-            strikes: session.strikes,
+            strikes: nextStrikes,
             maxStrikes: TERMINATE_STRIKE_THRESHOLD,
             reason: offTopicReason
           });
-        } else {
-          const priorTranscript = session.transcript || [];
-          const overflowCount = Math.max(0, priorTranscript.length - MAX_HISTORY_TURNS);
-          const recentHistory = priorTranscript.slice(-MAX_HISTORY_TURNS);
-          const runningSummary = overflowCount > 0
-            ? buildRunningSummary(priorTranscript.slice(0, overflowCount))
-            : session.summary;
-
-          const turnCount = priorTranscript.filter((m) => m.sender === 'user').length + 1;
-          const isFirstMessage = priorTranscript.length === 0;
-
-          botResponse = await getInterviewBotResponse(
-            userPrompt,
-            session.resumeContext,
-            isFirstMessage,
-            turnCount,
-            recentHistory,
-            runningSummary
-          );
         }
 
-        session.transcript.push({ sender: 'user', text: userPrompt, isCode: isCodeMessage, language });
-        session.transcript.push({ sender: 'bot', text: botResponse });
+        const updatedTopics = buildCoveredTopicsList(
+          [...priorTranscript, { sender: 'bot', text: botResponse }],
+          topicsCovered
+        );
 
-        if (session.transcript.length > MAX_HISTORY_TURNS) {
-          session.summary = buildRunningSummary(session.transcript.slice(0, -MAX_HISTORY_TURNS));
-        }
-
-        await session.save();
+        await InterviewSession.findOneAndUpdate(
+          { _id: roomId, status: 'active' },
+          {
+            $push: {
+              transcript: {
+                $each: [
+                  { sender: 'user', text: userPrompt, isCode: isCodeMessage, language },
+                  { sender: 'bot', text: botResponse }
+                ]
+              }
+            },
+            $set: {
+              strikes: nextStrikes,
+              summary: updatedTopics
+            }
+          },
+          { returnDocument: 'after' }
+        );
 
         io.to(roomId).emit('bot_typing', { isTyping: false });
         io.to(roomId).emit('new_message', {
           sender: 'bot',
           text: botResponse,
           isCodeReview: isCodeMessage,
-          strikes: session.strikes
+          strikes: nextStrikes
         });
         ack?.({ ok: true });
       } catch (error) {
@@ -263,6 +365,8 @@ const initSocket = (server, options = {}) => {
           retryable: true
         });
         ack?.({ ok: false, error: 'AI unavailable' });
+      } finally {
+        inFlightSessions.delete(roomId);
       }
     });
   });
@@ -270,4 +374,9 @@ const initSocket = (server, options = {}) => {
   return io;
 };
 
-module.exports = { initSocket };
+module.exports = {
+  initSocket,
+  buildCoveredTopicsList,
+  MAX_HISTORY_MESSAGES,
+  MAX_COVERED_TOPICS
+};

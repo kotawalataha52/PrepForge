@@ -39,8 +39,12 @@ const InterviewSessionSchema = new Schema({
   },
   status: {
     type: String,
-    enum: ['active', 'finished', 'terminated'],
+    enum: ['active', 'grading', 'finished', 'terminated'],
     default: 'active'
+  },
+  previousStatus: {
+    type: String,
+    enum: ['active', 'terminated']
   },
   transcript: {
     type: [SessionMessageSchema],

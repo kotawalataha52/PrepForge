@@ -145,13 +145,14 @@ flowchart TB
 ## 🛡️ Security & Reliability
  
 - **Fail-fast secrets & JWT hardening:** `JWT_SECRET` is required at startup (no hardcoded fallback). Tokens default to `7d` expiry (`JWT_EXPIRE` override). `authMiddleware` returns `401` if the user no longer exists.
-- **Input validation & rate limiting:** `express-validator` enforces string types and field constraints on `/api/auth/register` and `/api/auth/login` (rejecting NoSQL operator objects like `{"$ne": null}` with `400`). `express-rate-limit` applies strict limits (`10` req / 15 min) on auth endpoints and moderate limits (`30` req / 15 min) on `/api/interview/*` and `/api/resume/*`.
+- **Input validation & rate limiting:** `express-validator` enforces string types and field constraints on `/api/auth/register` (`password` min 8) and `/api/auth/login` (non-empty `password` up to 128 chars to support legacy accounts, while rejecting NoSQL operator objects like `{"$ne": null}` with `400`). `express-rate-limit` applies IP-keyed limits (`10` req / 15 min) on `/api/auth/login` and `/api/auth/register`, and per-user limits (`30` req / 15 min, keyed by `req.user.id`) only on Gemini-calling routes (`POST /api/interview/upload-resume`, `POST /api/interview/finish`, `POST /api/resume/*`); `GET /api/interview/history` and `GET /api/interview/:id` are not AI-rate-limited. Configure `TRUST_PROXY_HOPS` (e.g. `1` on Render/Railway/Heroku) so client IPs resolve accurately behind reverse proxies.
+- **Generic 5xx responses:** Unhandled `>= 500` errors log server-side and return a generic `'Server error'` without leaking internal messages.
 - **Restricted CORS:** HTTP CORS and Socket.io CORS allow only origins listed in `CLIENT_ORIGIN` (comma-separated).
-- **Server-side interview state:** `InterviewSession` stores resume context, transcript, status, and consecutive conduct strikes in MongoDB with a 24h TTL index. `/api/interview/finish` accepts only `{ interviewId }`, enforces ownership (`403`) and idempotency (`409`), and ignores any client-supplied transcript.
-- **Authenticated WebSockets:** `io.use` verifies `socket.handshake.auth.token` before connection; `join_interview` checks session ownership; `chat_message` enforces room membership, active status, 4,000-char limit, and a ~1s per-socket throttle.
-- **Honest AI layer:** Gemini calls authenticate via `x-goog-api-key` headers, share a 30s deadline with 429/5xx backoff across fallback models, enforce `responseSchema` + `zod` validation (retrying once on invalid JSON), and surface failures honestly (`503` on REST without writing to DB; `bot_error` on Socket.io) instead of returning fabricated fallback scores or questions.
+- **Atomic server-side interview state:** `InterviewSession` stores resume context, transcript, status (`active` | `grading` | `finished` | `terminated`), covered-topics memory (30-line cap), and consecutive conduct strikes in MongoDB with a 24h TTL index. `/api/interview/finish` accepts only `{ interviewId }`, atomically claims `grading` status (returning `409` on concurrent/duplicate calls and rolling back on failure), enforces ownership (`403`), and enforces a unique sparse index on `Interview.session`.
+- **Authenticated WebSockets & concurrency guards:** `io.use` verifies `socket.handshake.auth.token`; `join_interview` checks session ownership; `chat_message` enforces room membership, active status, a per-session in-flight lock, a 4,000-char limit, a ~1s per-socket throttle, a **40 user-turn cap per session**, and a **30 messages per 5 minutes per-user** rolling limit across all sockets. Transcript updates are atomic (`$push` / `$set`).
+- **Honest AI layer:** Gemini calls authenticate via `x-goog-api-key` headers, share a 30s deadline with 429/5xx backoff across configurable `GEMINI_MODELS` (logging 404 warnings for retired models), enforce `responseSchema` + `zod` validation (retrying once on invalid JSON), and surface failures honestly (`503` on REST without writing to DB; `bot_error` on Socket.io) instead of returning fabricated fallback scores or questions.
 - **Prompt-injection & upload defense:** Untrusted inputs (resume, JD, transcript) are isolated inside `<UNTRUSTED_*>` blocks with anti-injection instructions. Uploaded PDFs are verified against `%PDF` magic bytes in addition to `application/pdf` mimetype.
-- **Fair conduct detection:** Non-code messages are evaluated by a structured Gemini classifier (`{ onTopic, reason }`) where clarifying questions count as on-topic and classifier errors fail open (`onTopic: true`). Warnings trigger at 2 consecutive off-topic turns, and termination occurs only after 4 consecutive clear off-topic turns.
+- **Fair conduct detection:** Non-code messages run `classifyCandidateMessage` in parallel with reply generation (`Promise.all`), treating clarifying questions as on-topic and failing open (`onTopic: true`) on classifier error. Warnings trigger at 2 consecutive off-topic turns, and termination occurs only after 4 consecutive clear off-topic turns.
  
 ---
  
@@ -161,11 +162,11 @@ flowchart TB
  
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/auth/register` | 🌐 public | create a candidate account (`name` 2–60 chars, valid `email`, `password` ≥ 8) |
-| `POST` | `/api/auth/login` | 🌐 public | authenticate → 7d JWT |
+| `POST` | `/api/auth/register` | 🌐 public | create a candidate account (`name` 2–60 chars, valid `email`, `password` 8–128) |
+| `POST` | `/api/auth/login` | 🌐 public | authenticate → 7d JWT (`password` 1–128) |
 | `GET` | `/api/auth/me` | 🔒 JWT | current logged-in user |
 | `POST` | `/api/interview/upload-resume` | 🔒 JWT | multipart `resume` (PDF ≤ 5 MB) + `role` → `{ interviewId }` |
-| `POST` | `/api/interview/finish` | 🔒 JWT | `{ interviewId }` → grades server-side session transcript, saves `Interview`, marks session finished |
+| `POST` | `/api/interview/finish` | 🔒 JWT | `{ interviewId }` → atomically claims session, grades server-side transcript, saves `Interview`, marks session finished |
 | `GET` | `/api/interview/history` | 🔒 JWT | paginated past interviews (`?page=1&limit=10`, `limit <= 20`), omitting full `transcript` |
 | `GET` | `/api/interview/:id` | 🔒 JWT | single interview detail including full `transcript` (owner only) |
 | `POST` | `/api/resume/intel` | 🔒 JWT | multipart `resume` (PDF) + `role` → ATS score, missing keywords, improvements |
@@ -178,7 +179,7 @@ flowchart TB
 |---|---|---|
 | handshake | `auth` | `{ token }` — verified by `io.use` middleware |
 | client → server | `join_interview` | `{ interviewId }` — verifies session ownership and joins room |
-| client → server | `chat_message` | `{ interviewId, message, isCode, language }` (max 4000 chars, ~1 msg/s) |
+| client → server | `chat_message` | `{ interviewId, message, isCode, language }` (max 4000 chars, ~1 msg/s, 30 msgs / 5 min per user, max 40 user turns) |
 | server → client | `bot_typing` | `{ isTyping: boolean }` |
 | server → client | `new_message` | `{ sender: "bot", text, isCodeReview, strikes }` |
 | server → client | `conduct_warning` | `{ strikes, maxStrikes, reason }` |
@@ -216,8 +217,12 @@ MONGO_URI=mongodb://localhost:27017/prepforge
 JWT_SECRET=<required-strong-secret-at-least-32-chars>
 JWT_EXPIRE=7d                                  # optional, defaults to 7d
 CLIENT_ORIGIN=http://localhost:5173            # optional comma-separated CORS allowlist
+TRUST_PROXY_HOPS=0                             # set to 1 on Render / Railway / Heroku / nginx
 GEMINI_API_KEY=<your-gemini-api-key>
+GEMINI_MODELS=gemini-flash-lite-latest,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-2.0-flash-lite,gemini-2.0-flash  # optional comma-separated override
 ```
+
+> **Docker Compose (non-dev):** Set `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD` in your environment before running `docker compose up`; the dev default in `docker-compose.yml` is only for local development.
  
 ```bash
 npm run dev      # nodemon
@@ -230,14 +235,15 @@ API + WebSocket server: **http://localhost:5000** — `GET /` returns `PrepForge
 ### 3 · Run tests & linters
 
 ```bash
-# Backend tests (uses in-memory MongoDB + mocked Gemini responses) & lint
+# Backend lint & tests (uses in-memory MongoDB + mocked Gemini responses)
 cd backend
 npm run lint
 npm test
 
-# Frontend lint
+# Frontend lint & build check
 cd ../frontend
 npm run lint
+npm run build
 ```
  
 ### 4 · Run the frontend

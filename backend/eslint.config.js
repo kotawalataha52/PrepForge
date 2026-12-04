@@ -3,7 +3,7 @@ const globals = require('globals');
 
 module.exports = [
   {
-    ignores: ['node_modules/**', 'test.js', 'test_pdf.js']
+    ignores: ['node_modules/**']
   },
   {
     files: ['**/*.js'],

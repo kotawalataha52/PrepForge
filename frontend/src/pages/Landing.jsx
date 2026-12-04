@@ -17,7 +17,7 @@ import {
   ChevronRight 
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { motion, useScroll, useTransform } from 'framer-motion';
+import { motion } from 'framer-motion';
 
 const fadeIn = {
   hidden: { opacity: 0, y: 20 },
