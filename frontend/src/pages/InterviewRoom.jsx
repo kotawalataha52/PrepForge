@@ -45,16 +45,10 @@ const InterviewRoom = () => {
   const [isEnding, setIsEnding] = useState(false);
   const [feedbackData, setFeedbackData] = useState(null);
   const [strikes, setStrikes] = useState(0);
-  
-  const systemContext = location.state?.context;
-  const targetRole = location.state?.role || "Software Engineer";
+  const [botError, setBotError] = useState(null);
+  const [targetRole, setTargetRole] = useState(location.state?.role || 'Software Engineer');
 
   const chatEndRef = useRef(null);
-  const messagesRef = useRef([]);
-
-  useEffect(() => {
-    messagesRef.current = messages;
-  }, [messages]);
 
   const scrollToBottom = () => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -63,29 +57,66 @@ const InterviewRoom = () => {
 
   useEffect(() => {
     if (socket && user) {
-      socket.emit('join_interview', { id, context: systemContext });
+      socket.emit('join_interview', { interviewId: id });
 
       const welcome = `Welcome to your technical mock interview for the ${targetRole} role. We'll be exploring system architecture from your background, core Computer Science fundamentals (OS, DBMS, Networks), and DSA problem solving. Whenever you're ready, let's start with a brief overview of your technical background and your most technically demanding project.`;
-      
+
       setMessages([
         { id: 1, sender: 'bot', text: welcome }
       ]);
-      
+
       if (!isMuted) {
         speakText(welcome);
       }
 
+      socket.on('interview_joined', (data) => {
+        if (data?.role) {
+          setTargetRole(data.role);
+        }
+        if (typeof data?.strikes === 'number') {
+          setStrikes(data.strikes);
+        }
+        if (Array.isArray(data?.transcript) && data.transcript.length > 0) {
+          setMessages(
+            data.transcript.map((item, idx) => ({
+              id: `hist-${idx}`,
+              sender: item.sender,
+              text: item.text,
+              isCode: item.isCode,
+              language: item.language
+            }))
+          );
+        }
+      });
+
+      socket.on('interview_error', (data) => {
+        setBotError(data?.message || 'Unable to join interview session.');
+      });
+
+      socket.on('bot_error', (data) => {
+        setIsBotTyping(false);
+        setIsSubmittingCode(false);
+        setBotError(data?.message || 'The AI interviewer is temporarily unavailable. Please retry.');
+      });
+
+      socket.on('conduct_warning', (data) => {
+        if (typeof data?.strikes === 'number') {
+          setStrikes(data.strikes);
+        }
+      });
+
       socket.on('new_message', (data) => {
+        setBotError(null);
         if (typeof data.strikes === 'number') {
           setStrikes(data.strikes);
         }
 
         setMessages((prev) => [
-          ...prev, 
-          { 
-            id: Date.now(), 
-            sender: data.sender, 
-            text: data.text, 
+          ...prev,
+          {
+            id: Date.now(),
+            sender: data.sender,
+            text: data.text,
             isCode: data.isCode,
             language: data.language,
             isCodeReview: data.isCodeReview
@@ -98,38 +129,19 @@ const InterviewRoom = () => {
       });
 
       socket.on('interview_terminated', async (data) => {
-        setStrikes(3);
+        setStrikes(typeof data?.strikes === 'number' ? data.strikes : 4);
         stopSpeaking();
         setIsEnding(true);
+        setBotError(null);
 
         try {
-          const currentTranscript = messagesRef.current.map(m => ({ sender: m.sender, text: m.text }));
-          if (data?.finalMessage && !currentTranscript.some(m => m.text === data.finalMessage)) {
-            currentTranscript.push({ sender: 'bot', text: data.finalMessage });
-          }
-
           const response = await api.post('/interview/finish', {
-            transcript: currentTranscript,
-            mockId: id,
-            role: targetRole,
-            isTerminated: true
+            interviewId: id
           });
-
           setFeedbackData(response.data?.data);
         } catch (err) {
           console.error('Failed to finish terminated interview:', err);
-          setFeedbackData({
-            overallScore: 0,
-            feedback: "Interview automatically terminated due to excessive off-topic remarks (exceeded 2 strikes). Candidate failed to focus on the technical assessment.",
-            recommendation: "Strong No Hire",
-            scores: { technical: 0, communication: 0, problemSolving: 0 },
-            strengths: [],
-            improvements: [
-              "Conduct violation: Candidate repeatedly deflected or spoke off-topic during a formal interview.",
-              "Prepare to answer technical fundamentals directly and professionally."
-            ],
-            suggestedTopics: ["Professional Interview Etiquette", "Core Technical Topics"]
-          });
+          setBotError(err.response?.data?.message || 'Failed to save terminated session.');
         } finally {
           setIsEnding(false);
         }
@@ -140,6 +152,10 @@ const InterviewRoom = () => {
       });
 
       return () => {
+        socket.off('interview_joined');
+        socket.off('interview_error');
+        socket.off('bot_error');
+        socket.off('conduct_warning');
         socket.off('new_message');
         socket.off('interview_terminated');
         socket.off('bot_typing');
@@ -151,9 +167,10 @@ const InterviewRoom = () => {
     e?.preventDefault();
     if (input.trim() === '' || !socket) return;
 
+    setBotError(null);
     const newMsg = { id: Date.now(), sender: 'user', text: input };
     setMessages((prev) => [...prev, newMsg]);
-    
+
     socket.emit('chat_message', { interviewId: id, message: input });
     setInput('');
   };
@@ -161,17 +178,18 @@ const InterviewRoom = () => {
   // Submit code from the Live Code Editor directly to the AI Interviewer
   const handleCodeSubmit = ({ code, language }) => {
     if (!socket || !code.trim()) return;
+    setBotError(null);
     setIsSubmittingCode(true);
 
     const userMessageText = `[Submitted ${language} Code Solution]:\n\`\`\`${language.toLowerCase()}\n${code}\n\`\`\``;
-    
-    const newMsg = { 
-      id: Date.now(), 
-      sender: 'user', 
-      text: userMessageText, 
+
+    const newMsg = {
+      id: Date.now(),
+      sender: 'user',
+      text: userMessageText,
       isCode: true,
       rawCode: code,
-      language 
+      language
     };
 
     setMessages((prev) => [...prev, newMsg]);
@@ -191,21 +209,18 @@ const InterviewRoom = () => {
     }
 
     setIsEnding(true);
-    
+    setBotError(null);
+
     try {
       stopSpeaking();
-      const transcript = messages.map(msg => ({ sender: msg.sender, text: msg.text }));
-      
       const response = await api.post('/interview/finish', {
-        transcript,
-        mockId: id,
-        role: targetRole
+        interviewId: id
       });
 
       setFeedbackData(response.data?.data);
     } catch (error) {
       console.error('Failed to end interview:', error);
-      navigate('/dashboard');
+      setBotError(error.response?.data?.message || 'AI grading service is temporarily unavailable. Please try ending again.');
     } finally {
       setIsEnding(false);
     }
@@ -355,15 +370,15 @@ const InterviewRoom = () => {
           <div>
             <div className="flex items-center gap-2">
               <h2 className="font-display font-bold text-xs md:text-sm text-white">{targetRole}</h2>
-              {strikes > 0 && (
+              {strikes >= 2 && (
                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                  strikes >= 3 
-                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40' 
-                    : strikes === 2 
+                  strikes >= 4
+                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                    : strikes === 3
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse'
                     : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
                 }`}>
-                  {strikes >= 3 ? 'Terminated' : `${strikes}/2 Strikes`}
+                  {strikes >= 4 ? 'Terminated' : `${strikes}/4 Strikes`}
                 </span>
               )}
             </div>
@@ -392,39 +407,51 @@ const InterviewRoom = () => {
           </div>
         </div>
 
-        {/* Conduct Warning Banner if candidate has off-topic strikes */}
+        {/* Conduct Warning Banner if candidate reaches 2+ consecutive off-topic strikes */}
         <AnimatePresence>
-          {strikes > 0 && (
+          {strikes >= 2 && (
             <motion.div
               initial={{ opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: 'auto' }}
               exit={{ opacity: 0, height: 0 }}
               className={`mx-4 mt-3 p-3 rounded-xl border flex items-start gap-2.5 text-xs shadow-sm ${
-                strikes >= 3
+                strikes >= 4
                   ? 'bg-rose-950/40 border-rose-500/40 text-rose-200'
-                  : strikes === 2
+                  : strikes === 3
                   ? 'bg-amber-950/40 border-amber-500/50 text-amber-200'
                   : 'bg-amber-950/30 border-amber-500/30 text-amber-300'
               }`}
             >
-              <AlertCircle className={`w-4 h-4 shrink-0 mt-0.5 ${strikes >= 3 ? 'text-rose-400' : 'text-amber-400'}`} />
+              <AlertCircle className={`w-4 h-4 shrink-0 mt-0.5 ${strikes >= 4 ? 'text-rose-400' : 'text-amber-400'}`} />
               <div className="flex-1">
                 <p className="font-semibold text-[11px] uppercase tracking-wide">
-                  {strikes >= 3
+                  {strikes >= 4
                     ? 'Interview Terminated — Exceeded Conduct Limit'
-                    : `Conduct Warning: Strike ${strikes} of 2`}
+                    : `Conduct Warning: ${strikes} of 4 Consecutive Off-Topic Turns`}
                 </p>
                 <p className="text-[11px] opacity-90 mt-0.5 leading-snug">
-                  {strikes >= 3
-                    ? 'Session was terminated due to repeated off-topic remarks. Score recorded as 0/100 (Strong No Hire).'
-                    : strikes === 2
-                    ? 'Final warning! Talking off-topic, deflecting, or asking the AI questions again will automatically terminate the interview with an immediate score of 0/100.'
-                    : 'Please keep your responses strictly technical. Deviating off-topic more than 2 times automatically terminates the interview with a score of 0.'}
+                  {strikes >= 4
+                    ? 'Session was terminated after 4 consecutive off-topic turns. Score recorded as 0/100.'
+                    : strikes === 3
+                    ? 'Final warning: one more consecutive off-topic message will automatically terminate the interview.'
+                    : 'Please keep your responses focused on the technical interview. Reaching 4 consecutive off-topic turns ends the session.'}
                 </p>
               </div>
             </motion.div>
           )}
         </AnimatePresence>
+
+        {botError && (
+          <div className="mx-4 mt-3 p-3 rounded-xl border bg-rose-950/40 border-rose-500/40 text-rose-200 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{botError}</span>
+            </div>
+            <button onClick={() => setBotError(null)} className="text-rose-300 hover:text-white text-[11px] cursor-pointer">
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Chat Log */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">

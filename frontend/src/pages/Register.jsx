@@ -112,11 +112,11 @@ const Register = () => {
                   type="password"
                   name="password"
                   required
-                  minLength="6"
+                  minLength="8"
                   value={formData.password}
                   onChange={handleChange}
                   className="w-full bg-slate-50 border border-slate-200 text-slate-900 rounded-xl pl-10 pr-4 py-3 text-xs md:text-sm focus:outline-none focus:border-blue-500 focus:bg-white focus:ring-1 focus:ring-blue-500 transition placeholder:text-slate-400"
-                  placeholder="At least 6 characters"
+                  placeholder="At least 8 characters"
                 />
               </div>
             </div>

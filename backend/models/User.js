@@ -11,14 +11,14 @@ const UserSchema = new mongoose.Schema({
     required: true,
     unique: true,
     match: [
-      /^\w+([\.-]?\w+)*@\w+([\.-]?\w+)*(\.\w{2,3})+$/,
+      /^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})+$/,
       'Please add a valid email'
     ]
   },
   password: {
     type: String,
     required: true,
-    minlength: 6,
+    minlength: 8,
     select: false // Do not return password by default
   },
   createdAt: {
@@ -28,9 +28,9 @@ const UserSchema = new mongoose.Schema({
 });
 
 // Encrypt password using bcrypt before saving user
-UserSchema.pre('save', async function(next) {
+UserSchema.pre('save', async function () {
   if (!this.isModified('password')) {
-    return next();
+    return;
   }
 
   const salt = await bcrypt.genSalt(10);

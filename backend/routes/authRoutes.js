@@ -1,11 +1,53 @@
 const express = require('express');
+const { body, validationResult } = require('express-validator');
 const { registerUser, loginUser, getMe } = require('../controllers/authController');
 const { protect } = require('../middlewares/authMiddleware');
 
-const router = express.Router();
+function handleValidationErrors(req, res, next) {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) {
+    return res.status(400).json({
+      success: false,
+      message: errors.array()[0].msg,
+      errors: errors.array()
+    });
+  }
+  next();
+}
 
-router.post('/register', registerUser);
-router.post('/login', loginUser);
-router.get('/me', protect, getMe);
+const registerValidation = [
+  body('name')
+    .isString().withMessage('Name must be a string').bail()
+    .trim()
+    .isLength({ min: 2, max: 60 }).withMessage('Name must be between 2 and 60 characters'),
+  body('email')
+    .isString().withMessage('Email must be a string').bail()
+    .trim()
+    .isEmail().withMessage('Please provide a valid email'),
+  body('password')
+    .isString().withMessage('Password must be a string').bail()
+    .isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
+  handleValidationErrors
+];
 
-module.exports = router;
+const loginValidation = [
+  body('email')
+    .isString().withMessage('Email must be a string').bail()
+    .trim()
+    .isEmail().withMessage('Please provide a valid email'),
+  body('password')
+    .isString().withMessage('Password must be a string').bail()
+    .isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
+  handleValidationErrors
+];
+
+module.exports = function createAuthRoutes(authLimiter) {
+  const router = express.Router();
+  const limitMiddleware = authLimiter || ((req, res, next) => next());
+
+  router.post('/register', limitMiddleware, registerValidation, registerUser);
+  router.post('/login', limitMiddleware, loginValidation, loginUser);
+  router.get('/me', protect, getMe);
+
+  return router;
+};

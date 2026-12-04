@@ -74,10 +74,10 @@ const ConfigureInterviewModal = ({ isOpen, onClose }) => {
       formData.append('role', role);
 
       const res = await api.post('/interview/upload-resume', formData);
-      const { interviewId, context } = res.data.data;
-      
+      const { interviewId } = res.data.data;
+
       onClose();
-      navigate(`/interview/${interviewId}`, { state: { context, role } });
+      navigate(`/interview/${interviewId}`, { state: { role } });
 
     } catch (err) {
       console.error(err);

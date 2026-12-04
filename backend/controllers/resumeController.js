@@ -1,5 +1,23 @@
-const pdfParse = require('pdf-parse');
-const { analyzeResumeATS, rewriteAndTailorResume, rescoreTailoredResume } = require('../services/geminiService');
+const {
+  AIUnavailableError,
+  analyzeResumeATS,
+  rewriteAndTailorResume,
+  rescoreTailoredResume
+} = require('../services/geminiService');
+const { hasPdfMagicBytes, parsePdfText } = require('../utils/pdfValidator');
+
+function handleAiOrServerError(res, error, fallbackMessage) {
+  if (error instanceof AIUnavailableError || error?.statusCode === 503) {
+    return res.status(503).json({
+      success: false,
+      message: error.message || 'AI service is temporarily unavailable. Please try again shortly.'
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    message: `${fallbackMessage}: ${error?.message || 'Server error'}`
+  });
+}
 
 /**
  * @desc    Analyze resume for ATS score & feedback
@@ -7,28 +25,36 @@ const { analyzeResumeATS, rewriteAndTailorResume, rescoreTailoredResume } = requ
  * @access  Private
  */
 exports.analyzeResume = async (req, res) => {
-  if (!req.file || !req.body.role) {
+  if (!req.file || typeof req.body?.role !== 'string' || !req.body.role.trim()) {
     return res.status(400).json({ success: false, message: 'Please provide both a Resume PDF and a Target Role.' });
   }
 
+  if (!hasPdfMagicBytes(req.file.buffer)) {
+    return res.status(400).json({ success: false, message: 'Invalid PDF file. File signature does not match %PDF.' });
+  }
+
   try {
-    const dataBuffer = req.file.buffer;
-    const pdfData = await pdfParse(dataBuffer);
-    const pdfText = pdfData.text.replace(/\s+/g, ' ').trim();
+    let pdfText = '';
+    try {
+      pdfText = await parsePdfText(req.file.buffer);
+    } catch (pdfErr) {
+      console.error('PDF parsing error:', pdfErr);
+      return res.status(400).json({ success: false, message: 'Failed to read text from uploaded PDF. Please verify the file.' });
+    }
 
     if (!pdfText || pdfText.length < 50) {
       return res.status(400).json({ success: false, message: 'Could not extract readable text from this PDF. Please ensure it is text-searchable.' });
     }
 
-    const result = await analyzeResumeATS(pdfText, req.body.role);
+    const result = await analyzeResumeATS(pdfText, req.body.role.trim());
 
     return res.status(200).json({
       success: true,
       data: result
     });
   } catch (error) {
-    console.error("Critical Resume Intel Error:", error);
-    return res.status(500).json({ success: false, message: 'Failed to analyze resume: ' + (error.message || 'Server error') });
+    console.error('Critical Resume Intel Error:', error);
+    return handleAiOrServerError(res, error, 'Failed to analyze resume');
   }
 };
 
@@ -41,7 +67,7 @@ exports.rewriteResume = async (req, res) => {
   try {
     const { jobDescription, rawResumeText } = req.body;
 
-    if (!jobDescription || jobDescription.trim().length < 20) {
+    if (typeof jobDescription !== 'string' || jobDescription.trim().length < 20) {
       return res.status(400).json({
         success: false,
         message: 'Please provide a valid Job Description with at least 20 characters.'
@@ -50,12 +76,15 @@ exports.rewriteResume = async (req, res) => {
 
     let resumeContent = '';
 
-    // Extract text from uploaded PDF file if provided
     if (req.file) {
+      if (!hasPdfMagicBytes(req.file.buffer)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid PDF file. File signature does not match %PDF.'
+        });
+      }
       try {
-        const dataBuffer = req.file.buffer;
-        const pdfData = await pdfParse(dataBuffer);
-        resumeContent = pdfData.text.replace(/\s+/g, ' ').trim();
+        resumeContent = await parsePdfText(req.file.buffer);
       } catch (pdfErr) {
         console.error('PDF parsing error:', pdfErr);
         return res.status(400).json({
@@ -63,7 +92,7 @@ exports.rewriteResume = async (req, res) => {
           message: 'Failed to read text from uploaded PDF. Please verify the file.'
         });
       }
-    } else if (rawResumeText && rawResumeText.trim().length > 30) {
+    } else if (typeof rawResumeText === 'string' && rawResumeText.trim().length > 30) {
       resumeContent = rawResumeText.trim();
     } else {
       return res.status(400).json({
@@ -79,8 +108,7 @@ exports.rewriteResume = async (req, res) => {
       });
     }
 
-    console.log(`[Resume Tailor] Processing rewrite for JD length: ${jobDescription.length}, Resume length: ${resumeContent.length}`);
-    const tailoredData = await rewriteAndTailorResume(resumeContent, jobDescription);
+    const tailoredData = await rewriteAndTailorResume(resumeContent, jobDescription.trim());
 
     return res.status(200).json({
       success: true,
@@ -88,10 +116,7 @@ exports.rewriteResume = async (req, res) => {
     });
   } catch (error) {
     console.error('Resume Rewrite Error:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to rewrite and tailor resume: ' + (error.message || 'Server error')
-    });
+    return handleAiOrServerError(res, error, 'Failed to rewrite and tailor resume');
   }
 };
 
@@ -104,15 +129,14 @@ exports.rescoreResume = async (req, res) => {
   try {
     const { resumeData, jobDescription } = req.body;
 
-    if (!resumeData || !jobDescription) {
+    if (!resumeData || typeof resumeData !== 'object' || typeof jobDescription !== 'string' || !jobDescription.trim()) {
       return res.status(400).json({
         success: false,
         message: 'Please provide both the updated resume data and target job description.'
       });
     }
 
-    console.log(`[Resume Re-score] Re-evaluating ATS score for target role: ${resumeData.targetRole || 'SWE'}`);
-    const auditResult = await rescoreTailoredResume(resumeData, jobDescription);
+    const auditResult = await rescoreTailoredResume(resumeData, jobDescription.trim());
 
     return res.status(200).json({
       success: true,
@@ -120,9 +144,6 @@ exports.rescoreResume = async (req, res) => {
     });
   } catch (error) {
     console.error('Resume Rescore Error:', error);
-    return res.status(500).json({
-      success: false,
-      message: 'Failed to re-score resume: ' + (error.message || 'Server error')
-    });
+    return handleAiOrServerError(res, error, 'Failed to re-score resume');
   }
 };

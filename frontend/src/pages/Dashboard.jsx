@@ -77,7 +77,7 @@ const Dashboard = () => {
   useEffect(() => {
     const fetchHistory = async () => {
       try {
-        const res = await api.get('/interview/history');
+        const res = await api.get('/interview/history?limit=20');
         setInterviews(res.data?.data || []);
       } catch (err) {
         console.error("Failed fetching history", err);
@@ -87,6 +87,20 @@ const Dashboard = () => {
     };
     fetchHistory();
   }, []);
+
+  const handleSelectInterview = async (interview) => {
+    setSelectedInterviewForReview(interview);
+    if (!interview.transcript) {
+      try {
+        const res = await api.get(`/interview/${interview._id}`);
+        if (res.data?.data) {
+          setSelectedInterviewForReview(res.data.data);
+        }
+      } catch (err) {
+        console.error('Failed fetching interview details', err);
+      }
+    }
+  };
 
   const totalInterviews = interviews.length;
   const completedInterviews = interviews.filter(i => i.score !== undefined && i.score !== null).length;
@@ -219,7 +233,7 @@ const Dashboard = () => {
                   {interviews.map((interview) => (
                     <div 
                       key={interview._id}
-                      onClick={() => setSelectedInterviewForReview(interview)}
+                      onClick={() => handleSelectInterview(interview)}
                       className="p-3.5 rounded-xl bg-slate-50/70 border border-slate-100 hover:border-blue-300 hover:bg-blue-50/30 flex justify-between items-center gap-3 transition cursor-pointer group"
                     >
                       <div className="min-w-0">
@@ -229,7 +243,7 @@ const Dashboard = () => {
                         <p className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-2">
                           <span>{new Date(interview.createdAt).toLocaleDateString()}</span>
                           <span>•</span>
-                          <span>{Math.floor((interview.transcript?.length || 0)/2)} Questions</span>
+                          <span>{interview.questionCount ?? Math.floor((interview.transcript?.length || 0)/2)} Questions</span>
                         </p>
                       </div>
 
@@ -297,7 +311,7 @@ const Dashboard = () => {
                   </div>
 
                   <button
-                    onClick={() => setSelectedInterviewForReview(latestInterview)}
+                    onClick={() => handleSelectInterview(latestInterview)}
                     className="w-full py-2.5 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
                   >
                     <Eye className="w-3.5 h-3.5" />

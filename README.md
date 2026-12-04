@@ -48,9 +48,9 @@
 | 🪄 | **Job-tailored resume rewrite** — structured JSON output (contact, summary, categorized skills, experience, projects, education, certifications) using the Google XYZ bullet formula | `generateTailoredResume` |
 | 🔁 | **Live ATS re-scorer** — score recomputes from the edited resume data | `rescoreTailoredResume` |
 | 🎨 | **Template switcher & PDF export** — *Clean Tech* / *Ivy Minimal*, exported via `html2canvas` + `jsPDF` or browser print | `frontend/src/pages/ResumeTailor` |
-| 🛡️ | **Resilient AI layer** — 5-model fallback chain, per-call timeouts, JSON mode, and graceful fallback responses | `callGemini` |
-| 🔐 | **JWT auth** — bcrypt-hashed passwords, password never returned by default, 30-day tokens, protected REST routes | `controllers/authController.js`, `middlewares/authMiddleware.js` |
-| 🗂️ | **Private PDF handling** — resumes are PDF-only, capped at 5 MB, parsed in memory and never written to disk | Multer `memoryStorage` in `routes/` |
+| 🛡️ | **Honest, resilient AI layer** — 5-model fallback chain with 30s deadline, `x-goog-api-key` header auth, `responseSchema` + `zod` validation, and explicit 503 / `bot_error` surfacing | `callGemini`, `callGeminiJson` |
+| 🔐 | **Hardened JWT & socket auth** — fail-fast `JWT_SECRET`, bcrypt-hashed passwords, 7-day tokens, `express-validator`, rate limiting, and authenticated Socket.io rooms | `authController.js`, `authMiddleware.js`, `socketService.js` |
+| 🗂️ | **Private PDF handling** — resumes are PDF-only (`application/pdf` + `%PDF` magic-byte check), capped at 5 MB, parsed in memory and never written to disk | `middlewares/pdfUpload.js`, `utils/pdfValidator.js` |
  
 ---
  
@@ -65,20 +65,23 @@ sequenceDiagram
     participant DB as MongoDB
  
     C->>API: POST /api/interview/upload-resume (PDF + role)
-    API-->>C: interviewId + hidden context prompt
-    C->>S: join_interview { id, context }
-    S->>S: create room + in-memory history
+    API->>DB: create InterviewSession { user, role, resumeContext, expiresAt }
+    API-->>C: { interviewId }
+    C->>S: connect { auth: { token } } + join_interview { interviewId }
+    S->>DB: verify session ownership
     C->>S: chat_message { interviewId, message, isCode, language }
     S-->>C: bot_typing { isTyping: true }
-    S->>G: getInterviewBotResponse(message, context, turn, history)
-    G-->>S: 2–4 sentence reply ending in a question
+    S->>G: classifyCandidateMessage + getInterviewBotResponse (last 12 turns + summary)
+    G-->>S: 2–4 sentence reply ending in a question (or bot_error if unavailable)
+    S->>DB: persist transcript & strikes on InterviewSession
     S-->>C: bot_typing { isTyping: false }
-    S-->>C: new_message { sender: "bot", text, isCodeReview }
+    S-->>C: new_message { sender: "bot", text, isCodeReview, strikes }
     Note over C,S: repeat — topics rotate each turn
-    C->>API: POST /api/interview/finish { transcript, role, mockId }
+    C->>API: POST /api/interview/finish { interviewId }
+    API->>DB: load transcript, role & status from InterviewSession
     API->>G: gradeInterviewTranscript(role, transcript)
     G-->>API: score · feedback · strengths · improvements · rubricBreakdown
-    API->>DB: save Interview { user, mockId, role, score, feedback, transcript }
+    API->>DB: save Interview & mark InterviewSession finished
     API-->>C: saved interview
 ```
  
@@ -92,7 +95,7 @@ sequenceDiagram
  
 Code submissions get a verdict on correctness and edge cases, an exact Big-O statement, 2–3 sentences of feedback, then either an optimization challenge or a topic switch.
  
-> **Resume context:** `POST /api/interview/upload-resume` parses the PDF in memory, keeps the first ~2,000 characters, and wraps them with the target role into a hidden context prompt that steers the opening questions.
+> **Resume context:** `POST /api/interview/upload-resume` parses the PDF in memory (verifying `%PDF` magic bytes), summarizes resumes over 6,000 characters in one Gemini call (or keeps shorter resumes intact), and stores the context server-side in `InterviewSession`.
  
 ---
  
@@ -100,7 +103,7 @@ Code submissions get a verdict on correctness and edge cases, an exact Big-O sta
  
 ```mermaid
 flowchart LR
-    A["Upload PDF<br/>or paste text"] --> B["pdf-parse<br/>(in memory)"]
+    A["Upload PDF<br/>or paste text"] --> B["pdf-parse + %PDF check<br/>(in memory)"]
     B -->|"POST /resume/intel + target role"| C["generateATSIntel<br/>score · missing keywords · fixes"]
     B -->|"POST /resume/rewrite + job description"| D["generateTailoredResume<br/>structured JSON"]
     D --> E["Live Editor<br/>add · edit · remove sections"]
@@ -117,21 +120,20 @@ The tailored output is **structured JSON**, not a blob of text — that's what l
  
 ```mermaid
 flowchart TB
-    subgraph client["🖥️ Frontend — React 18 + Vite + Tailwind v4"]
-        UI["Dashboard · Interview · ResumeTailor<br/>Login · Register · Monaco Editor"]
+    subgraph client["🖥️ Frontend — React 19 + Vite + Tailwind v4"]
+        UI["Dashboard · InterviewRoom · ResumeTailor<br/>Login · Register · Monaco Editor"]
     end
     subgraph server["🟢 Backend — Node.js + Express (single HTTP server)"]
-        MW["helmet · cors · morgan · express.json"]
+        MW["helmet · cors (CLIENT_ORIGIN) · rate-limit · morgan"]
         REST["REST routes<br/>/api/auth · /api/interview · /api/resume"]
-        WS["Socket.io<br/>join_interview · chat_message · new_message"]
-        SVC["geminiService<br/>interview bot · feedback · ATS · tailor · rescore"]
-        MEM["In-memory session maps<br/>context · message count · history"]
+        WS["Socket.io (JWT auth)<br/>join_interview · chat_message · new_message · bot_error"]
+        SVC["geminiService<br/>bot · conduct classifier · feedback · ATS · tailor · rescore"]
     end
-    DB[("🍃 MongoDB<br/>User · Interview · Resume")]
-    AI{{"✨ Gemini REST API<br/>multi-model fallback"}}
+    DB[("🍃 MongoDB<br/>User · InterviewSession (TTL) · Interview")]
+    AI{{"✨ Gemini REST API<br/>x-goog-api-key + responseSchema + Zod"}}
     UI -->|"HTTPS + Bearer JWT"| MW --> REST --> SVC
-    UI <-->|"WebSocket"| WS --> SVC
-    WS --- MEM
+    UI <-->|"WebSocket + auth.token"| WS --> SVC
+    WS --> DB
     SVC --> AI
     REST --> DB
 ```
@@ -140,24 +142,16 @@ flowchart TB
  
 ---
  
-## 🛡️ The Resilient AI Layer
+## 🛡️ Security & Reliability
  
-Every AI feature goes through one function, `callGemini`:
- 
-```
-for each model in MODEL_FALLBACK_LIST (priority order):
-    POST generateContent  ──►  timeout via AbortController
-    non-200 / empty text / network error  ──►  log + try next model
-all models failed  ──►  throw → caller returns a graceful fallback
-```
- 
-| Concern | How it's handled |
-|---|---|
-| **Model outages / rate limits** | ordered chain of 5 fast Flash / Flash-Lite models; first healthy one wins |
-| **Hung requests** | per-call timeouts — 18 s interview, 15 s re-score, 25 s default, 30 s resume tailoring |
-| **Malformed JSON** | `responseMimeType: application/json` plus `extractJsonFromText`, which strips markdown fences |
-| **Latency** | tight `maxOutputTokens` per feature; interviewer replies capped at 2–4 sentences |
-| **Total failure** | the interviewer falls back to a curated question pool, so a session never dead-ends |
+- **Fail-fast secrets & JWT hardening:** `JWT_SECRET` is required at startup (no hardcoded fallback). Tokens default to `7d` expiry (`JWT_EXPIRE` override). `authMiddleware` returns `401` if the user no longer exists.
+- **Input validation & rate limiting:** `express-validator` enforces string types and field constraints on `/api/auth/register` and `/api/auth/login` (rejecting NoSQL operator objects like `{"$ne": null}` with `400`). `express-rate-limit` applies strict limits (`10` req / 15 min) on auth endpoints and moderate limits (`30` req / 15 min) on `/api/interview/*` and `/api/resume/*`.
+- **Restricted CORS:** HTTP CORS and Socket.io CORS allow only origins listed in `CLIENT_ORIGIN` (comma-separated).
+- **Server-side interview state:** `InterviewSession` stores resume context, transcript, status, and consecutive conduct strikes in MongoDB with a 24h TTL index. `/api/interview/finish` accepts only `{ interviewId }`, enforces ownership (`403`) and idempotency (`409`), and ignores any client-supplied transcript.
+- **Authenticated WebSockets:** `io.use` verifies `socket.handshake.auth.token` before connection; `join_interview` checks session ownership; `chat_message` enforces room membership, active status, 4,000-char limit, and a ~1s per-socket throttle.
+- **Honest AI layer:** Gemini calls authenticate via `x-goog-api-key` headers, share a 30s deadline with 429/5xx backoff across fallback models, enforce `responseSchema` + `zod` validation (retrying once on invalid JSON), and surface failures honestly (`503` on REST without writing to DB; `bot_error` on Socket.io) instead of returning fabricated fallback scores or questions.
+- **Prompt-injection & upload defense:** Untrusted inputs (resume, JD, transcript) are isolated inside `<UNTRUSTED_*>` blocks with anti-injection instructions. Uploaded PDFs are verified against `%PDF` magic bytes in addition to `application/pdf` mimetype.
+- **Fair conduct detection:** Non-code messages are evaluated by a structured Gemini classifier (`{ onTopic, reason }`) where clarifying questions count as on-topic and classifier errors fail open (`onTopic: true`). Warnings trigger at 2 consecutive off-topic turns, and termination occurs only after 4 consecutive clear off-topic turns.
  
 ---
  
@@ -167,12 +161,13 @@ all models failed  ──►  throw → caller returns a graceful fallback
  
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/auth/register` | 🌐 public | create a candidate account |
-| `POST` | `/api/auth/login` | 🌐 public | authenticate → JWT |
+| `POST` | `/api/auth/register` | 🌐 public | create a candidate account (`name` 2–60 chars, valid `email`, `password` ≥ 8) |
+| `POST` | `/api/auth/login` | 🌐 public | authenticate → 7d JWT |
 | `GET` | `/api/auth/me` | 🔒 JWT | current logged-in user |
-| `POST` | `/api/interview/upload-resume` | 🔒 JWT | multipart `resume` (PDF ≤ 5 MB) + `role` → `{ interviewId, context }` to start a session |
-| `POST` | `/api/interview/finish` | 🔒 JWT | `{ transcript, role, mockId }` → AI grades it, saves the interview, returns it |
-| `GET` | `/api/interview/history` | 🔒 JWT | the user's past interviews, newest first |
+| `POST` | `/api/interview/upload-resume` | 🔒 JWT | multipart `resume` (PDF ≤ 5 MB) + `role` → `{ interviewId }` |
+| `POST` | `/api/interview/finish` | 🔒 JWT | `{ interviewId }` → grades server-side session transcript, saves `Interview`, marks session finished |
+| `GET` | `/api/interview/history` | 🔒 JWT | paginated past interviews (`?page=1&limit=10`, `limit <= 20`), omitting full `transcript` |
+| `GET` | `/api/interview/:id` | 🔒 JWT | single interview detail including full `transcript` (owner only) |
 | `POST` | `/api/resume/intel` | 🔒 JWT | multipart `resume` (PDF) + `role` → ATS score, missing keywords, improvements |
 | `POST` | `/api/resume/rewrite` | 🔒 JWT | `jobDescription` + resume PDF *or* `rawResumeText` → tailored structured resume |
 | `POST` | `/api/resume/rescore` | 🔒 JWT | JSON `{ resumeData, jobDescription }` → updated match score and gaps |
@@ -181,19 +176,24 @@ all models failed  ──►  throw → caller returns a graceful fallback
  
 | Direction | Event | Payload |
 |---|---|---|
-| client → server | `join_interview` | `{ id, context }` — joins the room, stores resume context |
-| client → server | `chat_message` | `{ interviewId, message, isCode, language }` |
+| handshake | `auth` | `{ token }` — verified by `io.use` middleware |
+| client → server | `join_interview` | `{ interviewId }` — verifies session ownership and joins room |
+| client → server | `chat_message` | `{ interviewId, message, isCode, language }` (max 4000 chars, ~1 msg/s) |
 | server → client | `bot_typing` | `{ isTyping: boolean }` |
-| server → client | `new_message` | `{ sender: "bot", text, isCodeReview }` |
+| server → client | `new_message` | `{ sender: "bot", text, isCodeReview, strikes }` |
+| server → client | `conduct_warning` | `{ strikes, maxStrikes, reason }` |
+| server → client | `interview_terminated` | `{ reason, score, finalMessage, strikes }` |
+| server → client | `bot_error` | `{ message, retryable }` |
  
 ---
  
 ## 🚀 Getting Started
  
 ### Prerequisites
-- **Node.js 18+** (uses the built-in `fetch`)
-- **MongoDB** — local, or a free [Atlas](https://www.mongodb.com/atlas) cluster
+- **Node.js 20+** (uses built-in `fetch` and `node --test`)
+- **MongoDB** — local, Docker Compose, or [Atlas](https://www.mongodb.com/atlas)
 - A **[Google Gemini API key](https://aistudio.google.com/)**
+
 ### 1 · Clone
  
 ```bash
@@ -213,9 +213,9 @@ Create `backend/.env`:
 ```env
 PORT=5000
 MONGO_URI=mongodb://localhost:27017/prepforge
-# or Atlas: mongodb+srv://<username>:<password>@cluster.mongodb.net/prepforge?retryWrites=true&w=majority
-JWT_SECRET=<a-strong-secret-at-least-32-chars>
-JWT_EXPIRE=30d            # optional, defaults to 30d
+JWT_SECRET=<required-strong-secret-at-least-32-chars>
+JWT_EXPIRE=7d                                  # optional, defaults to 7d
+CLIENT_ORIGIN=http://localhost:5173            # optional comma-separated CORS allowlist
 GEMINI_API_KEY=<your-gemini-api-key>
 ```
  
@@ -225,9 +225,22 @@ npm run dev      # nodemon
 npm start
 ```
  
-API + WebSocket server: **http://localhost:5000** — `GET /` returns `PrepForge API Running`.
+API + WebSocket server: **http://localhost:5000** — `GET /` returns `PrepForge API Running`, `GET /health` returns `{ "status": "ok" }`.
+
+### 3 · Run tests & linters
+
+```bash
+# Backend tests (uses in-memory MongoDB + mocked Gemini responses) & lint
+cd backend
+npm run lint
+npm test
+
+# Frontend lint
+cd ../frontend
+npm run lint
+```
  
-### 3 · Run the frontend
+### 4 · Run the frontend
  
 ```bash
 cd frontend
@@ -237,7 +250,7 @@ npm run dev
  
 Open **http://localhost:5173**.
  
-### 4 · Try the full loop 🎮
+### 5 · Try the full loop 🎮
 1. **Register** and log in
 2. Start an **Interview** — upload your resume PDF, pick a target role, answer the opening question, then a CS-core one
 3. When the DSA problem arrives, solve it in the **Monaco editor** and submit — watch for the complexity review
@@ -252,22 +265,25 @@ Open **http://localhost:5173**.
 ```
 PrepForge/
 ├── backend/                          # Node.js · Express · Socket.io · MongoDB
-│   ├── config/db.js                  # MongoDB connection
+│   ├── config/                       # db.js, env.js (JWT_SECRET + CLIENT_ORIGIN)
 │   ├── controllers/                  # Auth, Interview, Resume
-│   ├── middlewares/                  # authMiddleware (JWT `protect`)
-│   ├── models/                       # User, Interview (Mongoose)
-│   ├── routes/                       # authRoutes, interviewRoutes, resumeRoutes (+ Multer config)
+│   ├── middlewares/                  # authMiddleware, pdfUpload
+│   ├── models/                       # User, Interview, InterviewSession (TTL)
+│   ├── routes/                       # authRoutes, interviewRoutes, resumeRoutes
 │   ├── services/
-│   │   ├── geminiService.js          # callGemini + interview bot, feedback, ATS, tailor, rescore
-│   │   └── socketService.js          # Socket.io rooms + in-memory session state
-│   └── server.js                     # Express + HTTP server + Socket.io bootstrap
-└── frontend/                         # React 18 + Vite 8 + Tailwind v4
+│   │   ├── geminiService.js          # callGemini, callGeminiJson (Zod), conduct classifier
+│   │   └── socketService.js          # JWT Socket.io auth + DB-backed session state
+│   ├── tests/                        # node --test suite (Phases 1–6)
+│   ├── utils/                        # pdfValidator.js (%PDF magic-byte check)
+│   ├── app.js                        # Express app factory (CORS, helmet, rate-limit)
+│   └── server.js                     # Startup bootstrap
+└── frontend/                         # React 19 + Vite 8 + Tailwind v4
     ├── public/                       # favicon, logo
     └── src/
-        ├── components/               # Logo, Navbar, Sidebar, Monaco wrapper
-        ├── context/                  # auth & app state
-        ├── pages/                    # Dashboard, Interview, ResumeTailor, Login, Register
-        ├── utils/                    # Axios client, helpers
+        ├── components/               # Logo, Navbar, Sidebar, Modals, Monaco wrapper
+        ├── context/                  # AuthContext, SocketContext (auth.token), ThemeContext
+        ├── pages/                    # Dashboard, InterviewRoom, ResumeIntel, ResumeTailor
+        ├── utils/                    # Axios client
         ├── App.jsx                   # routing + protected layout
         └── main.jsx
 ```
@@ -278,20 +294,11 @@ PrepForge/
  
 | Collection | Fields | Notes |
 |---|---|---|
-| `users` | `name`, `email`, `password`, `createdAt` | `email` UNIQUE + format-validated; `password` min 6 chars, bcrypt-hashed (10 salt rounds) in a `pre('save')` hook, `select: false` so it never leaks in queries; `matchPassword()` instance method |
-| `interviews` | `user` → User, `mockId`, `role`, `score`, `feedback`, `transcript[]`, timestamps | `transcript` is an embedded array of `{ sender: 'user' \| 'bot', text }`; `role` defaults to *Software Engineer* |
+| `users` | `name`, `email`, `password`, `createdAt` | `email` UNIQUE + format-validated; `password` min 8 chars, bcrypt-hashed (10 salt rounds) in a `pre('save')` hook, `select: false`; `matchPassword()` instance method |
+| `interviewsessions` | `user` → User, `role`, `resumeContext`, `status`, `transcript[]`, `summary`, `strikes`, `startedAt`, `expiresAt` | Server-side active interview state; `expiresAt` has a MongoDB TTL index (`expireAfterSeconds: 0`) |
+| `interviews` | `user` → User, `session` → InterviewSession, `role`, `score`, `feedback`, `strengths[]`, `improvements[]`, `rubricBreakdown`, `questionCount`, `transcript[]`, timestamps | Graded interview results; `GET /api/interview/history` omits `transcript`, `GET /api/interview/:id` returns full detail |
  
-> Resume PDFs and tailored resumes are processed in memory and returned to the client — they are not stored in MongoDB today.
- 
----
- 
-## 🔐 Security Model
- 
-- **bcrypt** hashing with per-user salts; passwords excluded from queries by default
-- **JWT** `protect` middleware guarding every REST route except register/login; tokens last 30 days by default (`JWT_EXPIRE`)
-- **helmet** security headers, **cors** enabled, **morgan** request logging
-- **Multer memory storage** — PDF-only filter, 5 MB cap, nothing written to disk
-- **Secrets in `.env`** — Gemini key, JWT secret, and DB URI stay out of source control
+> Resume PDFs are processed in memory and never written to disk.
 ---
  
 ## 🧪 Engineering Notes
