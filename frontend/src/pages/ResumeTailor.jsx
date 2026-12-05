@@ -22,8 +22,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import api from '../utils/api';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { exportResumeToA4Pdf } from '../utils/resumePdf';
 
 const SAMPLE_JDS = {
   frontend: {
@@ -89,14 +88,22 @@ const normalizeResumeData = (raw) => {
     portfolio: pInfo.portfolio || pInfo.website || ''
   };
 
-  // Normalize skills
+  // Normalize skills (include developerTools, databases, and cloudPlatforms from backend schema)
   let skills = { languages: [], frameworks: [], toolsAndCloud: [], methodologies: [] };
   if (Array.isArray(data.skills)) {
     skills.languages = data.skills;
   } else if (data.skills && typeof data.skills === 'object') {
     skills.languages = Array.isArray(data.skills.languages) ? data.skills.languages : [];
     skills.frameworks = Array.isArray(data.skills.frameworks) ? data.skills.frameworks : (Array.isArray(data.skills.libraries) ? data.skills.libraries : []);
-    skills.toolsAndCloud = Array.isArray(data.skills.toolsAndCloud) ? data.skills.toolsAndCloud : (Array.isArray(data.skills.tools) ? data.skills.tools : (Array.isArray(data.skills.cloud) ? data.skills.cloud : []));
+    const mergedTools = [
+      ...(Array.isArray(data.skills.toolsAndCloud) ? data.skills.toolsAndCloud : []),
+      ...(Array.isArray(data.skills.developerTools) ? data.skills.developerTools : []),
+      ...(Array.isArray(data.skills.databases) ? data.skills.databases : []),
+      ...(Array.isArray(data.skills.cloudPlatforms) ? data.skills.cloudPlatforms : []),
+      ...(Array.isArray(data.skills.tools) ? data.skills.tools : []),
+      ...(Array.isArray(data.skills.cloud) ? data.skills.cloud : [])
+    ];
+    skills.toolsAndCloud = [...new Set(mergedTools.map((s) => String(s).trim()).filter(Boolean))];
     skills.methodologies = Array.isArray(data.skills.methodologies) ? data.skills.methodologies : (Array.isArray(data.skills.other) ? data.skills.other : []);
   }
 
@@ -113,9 +120,9 @@ const normalizeResumeData = (raw) => {
       title: exp.title || exp.role || exp.position || 'Software Engineer',
       company: exp.company || exp.organization || 'Tech Company',
       location: exp.location || '',
-      startDate: exp.startDate || exp.start_date || exp.start || '2023',
-      endDate: exp.endDate || exp.end_date || exp.end || 'Present',
-      bullets: bullets.length > 0 ? bullets : ['Led core feature development aligned with modern engineering standards.']
+      startDate: exp.startDate || exp.start_date || exp.start || '',
+      endDate: exp.endDate || exp.end_date || exp.end || '',
+      bullets: bullets.length > 0 ? bullets : []
     };
   });
 
@@ -130,34 +137,28 @@ const normalizeResumeData = (raw) => {
 
   // Normalize education
   const rawEdu = Array.isArray(data.education) ? data.education : [];
-  const education = rawEdu.map((edu) => ({
-    degree: edu.degree || 'B.S. in Computer Science or Related Field',
-    institution: edu.institution || edu.university || edu.school || 'University',
-    location: edu.location || '',
-    graduationYear: edu.graduationYear || edu.year || edu.graduation_date || ''
-  }));
+  const education = rawEdu.map((edu) => {
+    const dateRange = [edu.startDate || edu.start_date, edu.endDate || edu.end_date].filter(Boolean).join(' - ');
+    return {
+      degree: edu.degree || 'B.S. in Computer Science or Related Field',
+      fieldOfStudy: edu.fieldOfStudy || edu.field_of_study || '',
+      institution: edu.institution || edu.university || edu.school || 'University',
+      location: edu.location || '',
+      graduationYear: edu.graduationYear || dateRange || edu.year || edu.graduation_date || '',
+      gpa: edu.gpa || ''
+    };
+  });
 
   return {
     personalInfo,
     targetRole: data.targetRole || data.target_role || 'Target Engineering Role',
-    matchScore: parseInt(data.matchScore || data.match_score || 92, 10),
-    summary: typeof data.summary === 'string' ? data.summary : 'Results-driven engineer with proven track record of architecting scalable systems and delivering high-impact solutions.',
+    matchScore: parseInt(data.matchScore || data.match_score || 0, 10),
+    summary: typeof data.summary === 'string' ? data.summary : '',
     skills,
-    experience: experience.length > 0 ? experience : [{
-      title: 'Software Engineer',
-      company: 'Engineering Firm',
-      location: 'Remote',
-      startDate: '2022',
-      endDate: 'Present',
-      bullets: ['Architected scalable features improving performance and reliability.']
-    }],
+    experience,
     projects,
-    education: education.length > 0 ? education : [{
-      degree: 'B.S. in Computer Science',
-      institution: 'University',
-      location: '',
-      graduationYear: '2023'
-    }],
+    education,
+    certifications: Array.isArray(data.certifications) ? data.certifications : [],
     tailoringHighlights: Array.isArray(data.tailoringHighlights) ? data.tailoringHighlights : [
       'Tailored technical keywords to match target job requirements',
       'Re-engineered bullet points with action verbs and metrics'
@@ -303,122 +304,17 @@ const ResumeTailor = () => {
     }
   };
 
-  const handleDownloadPDF = async () => {
-    const sourceSheet = resumeSheetRef.current;
-    if (!sourceSheet) return;
+  const handleDownloadPDF = () => {
+    if (!resumeData) return;
     setIsDownloadingPdf(true);
-
-    // Timeout safety guard so button never gets stuck loading
-    const safetyTimer = setTimeout(() => {
-      setIsDownloadingPdf(false);
-      window.print();
-    }, 8000);
-
-    let clone = null;
+    setError(null);
     try {
-      // Create an isolated, fixed-dimension clone for instant, high-fidelity capture
-      clone = sourceSheet.cloneNode(true);
-      clone.id = 'resume-export-clone';
-      clone.style.width = '794px'; // Standard A4 width in px at 96 DPI
-      clone.style.minWidth = '794px';
-      clone.style.maxWidth = '794px';
-      clone.style.boxSizing = 'border-box';
-      clone.style.padding = '36px 44px';
-      clone.style.position = 'fixed';
-      clone.style.left = '-9999px';
-      clone.style.top = '0';
-      clone.style.zIndex = '-9999';
-      clone.style.background = '#ffffff';
-      clone.style.color = '#111827';
-      clone.style.boxShadow = 'none';
-      clone.style.borderRadius = '0';
-      clone.style.border = 'none';
-      clone.style.letterSpacing = 'normal';
-      clone.style.wordSpacing = 'normal';
-
-      // Fix any text justification that can cause character stretching
-      const textNodes = clone.querySelectorAll('p, span, h1, h2, h3, div, li');
-      textNodes.forEach((node) => {
-        node.style.letterSpacing = 'normal';
-        node.style.wordSpacing = 'normal';
-        if (node.classList.contains('text-justify')) {
-          node.classList.remove('text-justify');
-          node.style.textAlign = 'left';
-        }
-      });
-
-      document.body.appendChild(clone);
-
-      const canvas = await html2canvas(clone, {
-        scale: 2, // High resolution (sharp text)
-        useCORS: true,
-        logging: false,
-        backgroundColor: '#ffffff'
-      });
-
-      const pdf = new jsPDF('p', 'mm', 'a4');
-      const pageWidth = 210;
-      const pageHeight = 297;
-      const ratio = canvas.height / canvas.width;
-
-      // Single-page fit if within ~A4 threshold
-      if (ratio <= 1.48) {
-        const imgData = canvas.toDataURL('image/png');
-        pdf.addImage(imgData, 'PNG', 0, 0, pageWidth, pageHeight);
-      } else {
-        // Multi-page clean canvas slicing
-        const pageCanvas = document.createElement('canvas');
-        const pageCtx = pageCanvas.getContext('2d');
-        const pageCanvasHeight = Math.floor(canvas.width * (pageHeight / pageWidth));
-        pageCanvas.width = canvas.width;
-        pageCanvas.height = pageCanvasHeight;
-
-        let totalHeight = canvas.height;
-        let currentY = 0;
-        let pageIndex = 0;
-
-        while (currentY < totalHeight) {
-          if (pageIndex > 0) {
-            pdf.addPage();
-          }
-
-          pageCtx.fillStyle = '#ffffff';
-          pageCtx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-
-          const sliceHeight = Math.min(pageCanvasHeight, totalHeight - currentY);
-          pageCtx.drawImage(
-            canvas,
-            0,
-            currentY,
-            canvas.width,
-            sliceHeight,
-            0,
-            0,
-            canvas.width,
-            sliceHeight
-          );
-
-          const pageData = pageCanvas.toDataURL('image/png');
-          pdf.addImage(pageData, 'PNG', 0, 0, pageWidth, pageHeight);
-
-          currentY += pageCanvasHeight;
-          pageIndex++;
-        }
-      }
-
-      const fileName = `${resumeData?.personalInfo?.fullName?.replace(/\s+/g, '_') || 'Tailored'}_Resume.pdf`;
-      pdf.save(fileName);
-      clearTimeout(safetyTimer);
+      exportResumeToA4Pdf(resumeData, resumeTemplate);
     } catch (err) {
       console.error('PDF export error:', err);
-      clearTimeout(safetyTimer);
-      window.print();
+      setError('Failed to generate A4 PDF. Please try again.');
     } finally {
-      if (clone && clone.parentNode) {
-        clone.parentNode.removeChild(clone);
-      }
       setIsDownloadingPdf(false);
-      clearTimeout(safetyTimer);
     }
   };
 
@@ -1350,33 +1246,43 @@ const ResumeTailor = () => {
               </div>
 
               {/* THE RESUME DOCUMENT SHEET */}
-              <div className="overflow-x-auto shadow-xl rounded-xl border border-slate-200/90">
+              <div className="overflow-x-auto shadow-xl rounded-xl border border-slate-200/90 bg-slate-100/60 p-3">
                 <div
                   id="resume-preview-sheet"
                   ref={resumeSheetRef}
-                  className={`bg-white text-gray-900 p-8 md:p-10 min-h-[980px] w-full max-w-[760px] mx-auto text-[12px] leading-normal shadow-lg ${
+                  className={`bg-white text-gray-900 p-10 md:p-12 min-h-[1040px] w-full max-w-[794px] mx-auto text-[12px] leading-relaxed shadow-md ${
                     resumeTemplate === 'minimal' ? 'font-serif' : 'font-sans'
                   }`}
                   style={{ color: '#111827' }}
                 >
                   {/* HEADER */}
                   <div className="border-b pb-3 mb-4 border-gray-300 text-center">
-                    <h1 className="text-2xl font-bold uppercase tracking-wide text-gray-950 font-display">
+                    <h1
+                      className="text-2xl font-bold uppercase tracking-wide"
+                      style={{ color: '#0a0f1c', letterSpacing: '0.04em' }}
+                    >
                       {resumeData.personalInfo?.fullName || 'Candidate Name'}
                     </h1>
-                    <p className="text-[11px] text-gray-600 mt-1 flex flex-wrap justify-center gap-2.5 font-medium">
-                      {resumeData.personalInfo?.email && <span>{resumeData.personalInfo.email}</span>}
-                      {resumeData.personalInfo?.phone && <span>• {resumeData.personalInfo.phone}</span>}
-                      {resumeData.personalInfo?.location && <span>• {resumeData.personalInfo.location}</span>}
-                      {resumeData.personalInfo?.linkedin && <span>• {resumeData.personalInfo.linkedin}</span>}
-                      {resumeData.personalInfo?.github && <span>• {resumeData.personalInfo.github}</span>}
+                    <p className="text-[11px] text-gray-600 mt-1 flex flex-wrap justify-center gap-x-2 gap-y-0.5 font-medium">
+                      {[
+                        resumeData.personalInfo?.email,
+                        resumeData.personalInfo?.phone,
+                        resumeData.personalInfo?.location,
+                        resumeData.personalInfo?.linkedin,
+                        resumeData.personalInfo?.github
+                      ]
+                        .filter(Boolean)
+                        .join('  |  ')}
                     </p>
                   </div>
 
                   {/* SUMMARY */}
                   {resumeData.summary && (
                     <div className="mb-4">
-                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-900 border-b border-gray-300 pb-0.5 mb-1.5 font-display">
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-1.5"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
                         Professional Summary
                       </h2>
                       <p className="text-gray-800 text-left leading-relaxed">
@@ -1388,7 +1294,10 @@ const ResumeTailor = () => {
                   {/* TECHNICAL SKILLS */}
                   {resumeData.skills && (
                     <div className="mb-4">
-                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-900 border-b border-gray-300 pb-0.5 mb-1.5 font-display">
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-1.5"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
                         Technical Skills
                       </h2>
                       <div className="space-y-0.5 text-[11px] text-gray-800">
@@ -1406,7 +1315,7 @@ const ResumeTailor = () => {
                         )}
                         {resumeData.skills.toolsAndCloud?.length > 0 && (
                           <div>
-                            <span className="font-semibold text-gray-950">Tools & Cloud: </span>
+                            <span className="font-semibold text-gray-950">Tools, Databases & Cloud: </span>
                             {resumeData.skills.toolsAndCloud.join(', ')}
                           </div>
                         )}
@@ -1423,31 +1332,40 @@ const ResumeTailor = () => {
                   {/* WORK EXPERIENCE */}
                   {resumeData.experience?.length > 0 && (
                     <div className="mb-4">
-                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-900 border-b border-gray-300 pb-0.5 mb-2 font-display">
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-2"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
                         Work Experience
                       </h2>
                       <div className="space-y-3">
                         {resumeData.experience.map((exp, idx) => (
                           <div key={idx} className="space-y-0.5">
-                            <div className="flex justify-between items-baseline">
+                            <div className="flex justify-between items-baseline gap-4">
                               <span className="font-bold text-gray-950 text-xs">
                                 {exp.title}
                               </span>
-                              <span className="text-[11px] text-gray-600 font-medium">
-                                {exp.startDate} - {exp.endDate}
-                              </span>
+                              {(exp.startDate || exp.endDate) && (
+                                <span className="text-[11px] text-gray-600 font-medium shrink-0">
+                                  {[exp.startDate, exp.endDate].filter(Boolean).join(' - ')}
+                                </span>
+                              )}
                             </div>
-                            <div className="flex justify-between text-[11px] text-gray-700 italic">
-                              <span>{exp.company}</span>
-                              <span>{exp.location}</span>
-                            </div>
-                            <ul className="list-disc ml-4 space-y-0.5 text-gray-800 text-[11px] mt-0.5">
-                              {exp.bullets?.map((bullet, bIdx) => (
-                                <li key={bIdx} className="leading-relaxed">
-                                  {bullet}
-                                </li>
-                              ))}
-                            </ul>
+                            {(exp.company || exp.location) && (
+                              <div className="flex justify-between text-[11px] text-gray-700 italic">
+                                <span>{exp.company}</span>
+                                <span>{exp.location}</span>
+                              </div>
+                            )}
+                            {exp.bullets?.length > 0 && (
+                              <ul className="list-disc ml-4 space-y-0.5 text-gray-800 text-[11px] mt-0.5">
+                                {exp.bullets.map((bullet, bIdx) => (
+                                  <li key={bIdx} className="leading-relaxed">
+                                    {bullet}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -1457,17 +1375,20 @@ const ResumeTailor = () => {
                   {/* PROJECTS */}
                   {resumeData.projects?.length > 0 && (
                     <div className="mb-4">
-                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-900 border-b border-gray-300 pb-0.5 mb-1.5 font-display">
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-1.5"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
                         Key Projects
                       </h2>
-                      <div className="space-y-2">
+                      <div className="space-y-2.5">
                         {resumeData.projects.map((proj, pIdx) => (
                           <div key={pIdx} className="text-[11px] space-y-0.5">
-                            <div className="flex justify-between font-bold text-gray-950">
+                            <div className="flex justify-between items-baseline gap-4 font-bold text-gray-950">
                               <span>{proj.name}</span>
                               {proj.techStack?.length > 0 && (
-                                <span className="font-normal text-gray-600 text-[10px]">
-                                  [{proj.techStack.join(', ')}]
+                                <span className="font-normal italic text-gray-600 text-[10px] shrink-0">
+                                  {proj.techStack.join(', ')}
                                 </span>
                               )}
                             </div>
@@ -1475,7 +1396,7 @@ const ResumeTailor = () => {
                             {proj.bullets?.length > 0 && (
                               <ul className="list-disc ml-4 space-y-0.5 text-gray-800">
                                 {proj.bullets.map((b, bI) => (
-                                  <li key={bI}>{b}</li>
+                                  <li key={bI} className="leading-relaxed">{b}</li>
                                 ))}
                               </ul>
                             )}
@@ -1487,21 +1408,48 @@ const ResumeTailor = () => {
 
                   {/* EDUCATION */}
                   {resumeData.education?.length > 0 && (
-                    <div>
-                      <h2 className="text-[11px] font-bold uppercase tracking-wider text-gray-900 border-b border-gray-300 pb-0.5 mb-1.5 font-display">
+                    <div className={resumeData.certifications?.length > 0 ? 'mb-4' : ''}>
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-1.5"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
                         Education
                       </h2>
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         {resumeData.education.map((edu, eIdx) => (
-                          <div key={eIdx} className="flex justify-between text-[11px]">
+                          <div key={eIdx} className="flex justify-between items-baseline gap-4 text-[11px]">
                             <div>
-                              <span className="font-bold text-gray-950">{edu.degree}</span>
-                              <span className="text-gray-700">, {edu.institution}</span>
+                              <span className="font-bold text-gray-950">
+                                {edu.fieldOfStudy && !edu.degree.toLowerCase().includes(edu.fieldOfStudy.toLowerCase())
+                                  ? `${edu.degree} in ${edu.fieldOfStudy}`
+                                  : edu.degree}
+                              </span>
+                              <span className="text-gray-700"> — {edu.institution}</span>
+                              {edu.gpa && <span className="text-gray-600"> ({edu.gpa})</span>}
                             </div>
-                            <span className="text-gray-600">{edu.graduationYear}</span>
+                            {edu.graduationYear && (
+                              <span className="text-gray-600 shrink-0">{edu.graduationYear}</span>
+                            )}
                           </div>
                         ))}
                       </div>
+                    </div>
+                  )}
+
+                  {/* CERTIFICATIONS */}
+                  {resumeData.certifications?.length > 0 && (
+                    <div>
+                      <h2
+                        className="text-[11px] font-bold uppercase tracking-wider border-b border-gray-300 pb-0.5 mb-1.5"
+                        style={{ color: '#111827', letterSpacing: '0.06em' }}
+                      >
+                        Certifications
+                      </h2>
+                      <ul className="list-disc ml-4 space-y-0.5 text-gray-800 text-[11px]">
+                        {resumeData.certifications.map((cert, cIdx) => (
+                          <li key={cIdx}>{cert}</li>
+                        ))}
+                      </ul>
                     </div>
                   )}
                 </div>

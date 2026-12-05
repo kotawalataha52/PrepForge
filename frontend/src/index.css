@@ -88,10 +88,13 @@
 @media print {
   @page {
     size: A4;
-    margin: 12mm 15mm;
+    margin: 0;
   }
-  body {
+  html, body {
     background: #ffffff !important;
+    color: #111827 !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
   body * {
     visibility: hidden;
@@ -100,17 +103,24 @@
     visibility: visible;
   }
   #resume-preview-sheet {
-    position: absolute;
+    position: fixed;
     left: 0;
     top: 0;
-    width: 100% !important;
-    max-width: 100% !important;
+    width: 210mm !important;
+    min-height: 297mm !important;
+    max-width: none !important;
     margin: 0 !important;
-    padding: 0 !important;
+    padding: 14mm 16mm !important;
+    box-sizing: border-box !important;
     background: #ffffff !important;
     color: #111827 !important;
     box-shadow: none !important;
     border: none !important;
+    letter-spacing: normal !important;
+  }
+  #resume-preview-sheet h1,
+  #resume-preview-sheet h2 {
+    color: #111827 !important;
     letter-spacing: normal !important;
   }
 }

@@ -8,6 +8,7 @@ import ProtectedRoute from '../components/routing/ProtectedRoute';
 import Login from '../pages/Login';
 import Register from '../pages/Register';
 import InterviewRoom from '../pages/InterviewRoom';
+import { exportResumeToA4Pdf } from '../utils/resumePdf';
 
 const mockIoSocket = {
   handlers: {},
@@ -20,6 +21,26 @@ const mockIoSocket = {
   emit: vi.fn(),
   close: vi.fn()
 };
+
+const pdfMocks = vi.hoisted(() => ({
+  save: vi.fn(),
+  text: vi.fn(),
+  line: vi.fn(),
+  addPage: vi.fn(),
+  setFont: vi.fn(),
+  setFontSize: vi.fn(),
+  setTextColor: vi.fn(),
+  setDrawColor: vi.fn(),
+  setLineWidth: vi.fn(),
+  getTextWidth: vi.fn((str) => String(str || '').length * 2),
+  splitTextToSize: vi.fn((str) => [String(str || '')])
+}));
+
+vi.mock('jspdf', () => ({
+  default: vi.fn(function MockJsPdf() {
+    return pdfMocks;
+  })
+}));
 
 vi.mock('socket.io-client', () => ({
   io: vi.fn(() => mockIoSocket)
@@ -161,5 +182,48 @@ describe('Phase M - Frontend Routing, Auth & Socket Error States', () => {
     );
 
     expect(clearError).toHaveBeenCalledTimes(1);
+  });
+
+  it('exportResumeToA4Pdf generates a clean A4 vector PDF without PrepForge watermarks or print dialog', () => {
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+    const filename = exportResumeToA4Pdf({
+      personalInfo: {
+        fullName: 'Kuruba Raghavendra',
+        email: 'raghav@example.com',
+        phone: '+91 9000000000',
+        location: 'Hyderabad, India'
+      },
+      summary: 'Final-year CS student specializing in Java backend systems.',
+      skills: {
+        languages: ['Java', 'Python'],
+        frameworks: ['Spring Boot'],
+        toolsAndCloud: ['Docker', 'PostgreSQL', 'Redis'],
+        methodologies: []
+      },
+      experience: [],
+      projects: [{
+        name: 'Mercury E-Commerce Backend',
+        techStack: ['Java', 'Spring Boot', 'Redis'],
+        bullets: ['Built REST backend with JWT authentication.']
+      }],
+      education: [{
+        degree: 'B.Tech',
+        institution: 'G. Pullaiah College of Engineering and Technology',
+        graduationYear: '2025'
+      }],
+      certifications: []
+    }, 'modern');
+
+    expect(filename).toBe('Kuruba_Raghavendra_Resume.pdf');
+    expect(pdfMocks.save).toHaveBeenCalledWith('Kuruba_Raghavendra_Resume.pdf');
+    expect(printSpy).not.toHaveBeenCalled();
+
+    const renderedText = pdfMocks.text.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(renderedText).toContain('KURUBA RAGHAVENDRA');
+    expect(renderedText).toContain('Docker, PostgreSQL, Redis');
+    expect(renderedText).not.toContain('PrepForge');
+    expect(renderedText).not.toContain('WORK EXPERIENCE');
+
+    printSpy.mockRestore();
   });
 });
