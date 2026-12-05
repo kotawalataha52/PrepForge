@@ -14,6 +14,10 @@ const Login = () => {
   const sessionMessage = location.state?.message;
 
   useEffect(() => {
+    clearError();
+  }, [clearError]);
+
+  useEffect(() => {
     if (user) {
       navigate('/dashboard', { replace: true });
     }

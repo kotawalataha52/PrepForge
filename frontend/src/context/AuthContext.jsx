@@ -46,6 +46,13 @@ export const AuthProvider = ({ children }) => {
     loadUser();
   }, [token, logout]);
 
+  const formatAuthError = (err, fallback) => {
+    if (!err?.response) {
+      return 'Unable to reach the server. Please check your connection or backend CORS settings.';
+    }
+    return err.response?.data?.message || fallback;
+  };
+
   // Register User
   const register = async (name, email, password) => {
     setError(null);
@@ -56,7 +63,7 @@ export const AuthProvider = ({ children }) => {
       setUser(res.data.user);
       return true;
     } catch (err) {
-      setError(err.response?.data?.message || 'Registration failed');
+      setError(formatAuthError(err, 'Registration failed'));
       return false;
     }
   };
@@ -71,12 +78,12 @@ export const AuthProvider = ({ children }) => {
       setUser(res.data.user);
       return true;
     } catch (err) {
-      setError(err.response?.data?.message || 'Login failed');
+      setError(formatAuthError(err, 'Login failed'));
       return false;
     }
   };
 
-  const clearError = () => setError(null);
+  const clearError = useCallback(() => setError(null), []);
 
   return (
     <AuthContext.Provider

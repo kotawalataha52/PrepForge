@@ -6,6 +6,7 @@ import { AuthContext } from '../context/AuthContext';
 import { SocketProvider, SocketContext } from '../context/SocketContext';
 import ProtectedRoute from '../components/routing/ProtectedRoute';
 import Login from '../pages/Login';
+import Register from '../pages/Register';
 import InterviewRoom from '../pages/InterviewRoom';
 
 const mockIoSocket = {
@@ -145,5 +146,20 @@ describe('Phase M - Frontend Routing, Auth & Socket Error States', () => {
 
     fireEvent.click(backBtn);
     expect(screen.getByText('Dashboard Home')).toBeInTheDocument();
+  });
+
+  it('Register clears stale auth error on mount', () => {
+    const clearError = vi.fn();
+    render(
+      <MemoryRouter initialEntries={['/register']}>
+        <AuthContext.Provider value={{ register: vi.fn(), user: null, error: null, clearError }}>
+          <Routes>
+            <Route path="/register" element={<Register />} />
+          </Routes>
+        </AuthContext.Provider>
+      </MemoryRouter>
+    );
+
+    expect(clearError).toHaveBeenCalledTimes(1);
   });
 });

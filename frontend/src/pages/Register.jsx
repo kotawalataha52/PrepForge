@@ -12,6 +12,10 @@ const Register = () => {
   const navigate = useNavigate();
 
   useEffect(() => {
+    clearError();
+  }, [clearError]);
+
+  useEffect(() => {
     if (user) {
       navigate('/dashboard', { replace: true });
     }
