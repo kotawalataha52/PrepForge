@@ -4,6 +4,7 @@ const {
   uploadResume,
   finishInterview,
   getHistory,
+  getStats,
   getInterviewById
 } = require('../controllers/interviewController');
 const { protect } = require('../middlewares/authMiddleware');
@@ -15,6 +16,7 @@ module.exports = function createInterviewRoutes(aiLimiter) {
   router.post('/upload-resume', protect, limitMiddleware, pdfUpload.single('resume'), uploadResume);
   router.post('/finish', protect, limitMiddleware, finishInterview);
   router.get('/history', protect, getHistory);
+  router.get('/stats', protect, getStats);
   router.get('/:id', protect, getInterviewById);
 
   return router;

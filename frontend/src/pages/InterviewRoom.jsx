@@ -43,6 +43,7 @@ const InterviewRoom = () => {
   });
 
   const [isEnding, setIsEnding] = useState(false);
+  const [isAwaitingReply, setIsAwaitingReply] = useState(false);
   const [feedbackData, setFeedbackData] = useState(null);
   const [strikes, setStrikes] = useState(0);
   const [botError, setBotError] = useState(null);
@@ -125,6 +126,7 @@ const InterviewRoom = () => {
     const handleBotError = (data) => {
       setIsBotTyping(false);
       setIsSubmittingCode(false);
+      setIsAwaitingReply(false);
       setBotError(data?.message || 'The AI interviewer is temporarily unavailable. Please retry.');
     };
 
@@ -136,6 +138,7 @@ const InterviewRoom = () => {
 
     const handleNewMessage = (data) => {
       setBotError(null);
+      setIsAwaitingReply(false);
       if (typeof data.strikes === 'number') {
         setStrikes(data.strikes);
       }
@@ -159,6 +162,7 @@ const InterviewRoom = () => {
 
     const handleTerminated = async (data) => {
       setStrikes(typeof data?.strikes === 'number' ? data.strikes : 4);
+      setIsAwaitingReply(false);
       stopSpeakingRef.current();
       setIsEnding(true);
       setBotError(null);
@@ -190,6 +194,7 @@ const InterviewRoom = () => {
 
     return () => {
       setIsJoined(false);
+      setIsAwaitingReply(false);
       socket.off('interview_joined', handleJoined);
       socket.off('interview_error', handleInterviewError);
       socket.off('bot_error', handleBotError);
@@ -208,6 +213,7 @@ const InterviewRoom = () => {
     if (input.trim() === '' || !socket || !canSendMessage) return;
 
     setBotError(null);
+    setIsAwaitingReply(true);
     const newMsg = { id: Date.now(), sender: 'user', text: input };
     setMessages((prev) => [...prev, newMsg]);
 
@@ -220,6 +226,7 @@ const InterviewRoom = () => {
     if (!socket || !code.trim() || !canSendMessage) return;
     setBotError(null);
     setIsSubmittingCode(true);
+    setIsAwaitingReply(true);
 
     const userMessageText = `[Submitted ${language} Code Solution]:\n\`\`\`${language.toLowerCase()}\n${code}\n\`\`\``;
 
@@ -392,7 +399,8 @@ const InterviewRoom = () => {
 
           <button 
             onClick={endInterview}
-            className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs flex items-center justify-center gap-1.5 shadow-md shadow-rose-600/30 transition cursor-pointer"
+            disabled={isBotTyping || isAwaitingReply || isEnding}
+            className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs flex items-center justify-center gap-1.5 shadow-md shadow-rose-600/30 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <PhoneOff className="w-3.5 h-3.5" />
             <span>End & Grade Session</span>
@@ -459,7 +467,8 @@ const InterviewRoom = () => {
 
             <button 
               onClick={endInterview}
-              className="lg:hidden px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-semibold"
+              disabled={isBotTyping || isAwaitingReply || isEnding}
+              className="lg:hidden px-2.5 py-1 rounded-lg bg-rose-500/20 text-rose-400 border border-rose-500/30 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
             >
               End
             </button>

@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const Interview = require('../models/Interview');
 const InterviewSession = require('../models/InterviewSession');
+const sessionLocks = require('../services/sessionLocks');
 const {
   AIUnavailableError,
   gradeInterviewTranscript,
@@ -89,6 +90,13 @@ exports.finishInterview = async (req, res) => {
     return res.status(400).json({ success: false, message: 'Valid interviewId is required.' });
   }
 
+  if (sessionLocks.isBusy(interviewId)) {
+    return res.status(409).json({
+      success: false,
+      message: 'The interviewer is still responding. Please try again in a moment.'
+    });
+  }
+
   let claimedSession;
   try {
     claimedSession = await InterviewSession.findOneAndUpdate(
@@ -97,9 +105,33 @@ exports.finishInterview = async (req, res) => {
         user: req.user._id,
         status: { $in: ['active', 'terminated'] }
       },
-      { $set: { status: 'grading' } },
-      { returnDocument: 'before' }
+      [
+        {
+          $set: {
+            previousStatus: '$status',
+            status: 'grading',
+            gradingStartedAt: '$$NOW'
+          }
+        }
+      ],
+      { returnDocument: 'before', updatePipeline: true }
     );
+
+    if (!claimedSession) {
+      const staleMs = req.app?.locals?.gradingStaleMs ?? (Number(process.env.GRADING_STALE_MS) || 120000);
+      const staleCutoff = new Date(Date.now() - staleMs);
+
+      claimedSession = await InterviewSession.findOneAndUpdate(
+        {
+          _id: interviewId,
+          user: req.user._id,
+          status: 'grading',
+          gradingStartedAt: { $lte: staleCutoff }
+        },
+        { $set: { gradingStartedAt: new Date() } },
+        { returnDocument: 'before' }
+      );
+    }
 
     if (!claimedSession) {
       const existing = await InterviewSession.findById(interviewId).select('user status');
@@ -116,12 +148,17 @@ exports.finishInterview = async (req, res) => {
     return res.status(500).json({ success: false, message: 'Server error claiming the interview session.' });
   }
 
-  const originalStatus = claimedSession.status;
+  const originalStatus = claimedSession.status === 'grading'
+    ? (claimedSession.previousStatus || 'active')
+    : claimedSession.status;
   const isTerminated = originalStatus === 'terminated';
   const transcript = Array.isArray(claimedSession.transcript) ? claimedSession.transcript : [];
 
   if (transcript.length === 0 && !isTerminated) {
-    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: originalStatus } }).catch(() => {});
+    await InterviewSession.findByIdAndUpdate(
+      interviewId,
+      { $set: { status: originalStatus }, $unset: { gradingStartedAt: '' } }
+    ).catch(() => {});
     return res.status(400).json({ success: false, message: 'No interview transcript recorded for this session.' });
   }
 
@@ -147,7 +184,10 @@ exports.finishInterview = async (req, res) => {
       transcript: persistedTranscript
     });
 
-    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: 'finished' } });
+    await InterviewSession.findByIdAndUpdate(
+      interviewId,
+      { $set: { status: 'finished' }, $unset: { gradingStartedAt: '' } }
+    );
 
     return res.status(201).json({
       success: true,
@@ -157,12 +197,18 @@ exports.finishInterview = async (req, res) => {
     console.error('Finish Interview Error:', error);
 
     if (error?.code === 11000) {
-      await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: 'finished' } }).catch(() => {});
+      await InterviewSession.findByIdAndUpdate(
+        interviewId,
+        { $set: { status: 'finished' }, $unset: { gradingStartedAt: '' } }
+      ).catch(() => {});
       return res.status(409).json({ success: false, message: 'Interview session has already been finished.' });
     }
 
-    // Restore original status so the candidate can retry finishing later
-    await InterviewSession.findByIdAndUpdate(interviewId, { $set: { status: originalStatus } }).catch(() => {});
+    // Restore original status and clear gradingStartedAt so the candidate can retry
+    await InterviewSession.findByIdAndUpdate(
+      interviewId,
+      { $set: { status: originalStatus }, $unset: { gradingStartedAt: '' } }
+    ).catch(() => {});
 
     if (error instanceof AIUnavailableError || error?.statusCode === 503) {
       return res.status(503).json({
@@ -205,6 +251,37 @@ exports.getHistory = async (req, res) => {
   } catch (error) {
     console.error('History Fetch Error:', error);
     return res.status(500).json({ success: false, message: 'Server error fetching your history.' });
+  }
+};
+
+// @desc    Get aggregated interview stats across all sessions for current user
+// @route   GET /api/interview/stats
+// @access  Private
+exports.getStats = async (req, res) => {
+  try {
+    const [result] = await Interview.aggregate([
+      { $match: { user: req.user._id } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: 1 },
+          averageScore: { $avg: '$score' },
+          bestScore: { $max: '$score' }
+        }
+      }
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        total: result?.total || 0,
+        averageScore: result ? Math.round(result.averageScore) : 0,
+        bestScore: result?.bestScore ?? 0
+      }
+    });
+  } catch (error) {
+    console.error('Stats Fetch Error:', error);
+    return res.status(500).json({ success: false, message: 'Server error fetching your stats.' });
   }
 };
 

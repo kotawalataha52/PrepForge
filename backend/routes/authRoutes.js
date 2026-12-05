@@ -41,12 +41,13 @@ const loginValidation = [
   handleValidationErrors
 ];
 
-module.exports = function createAuthRoutes(authLimiter) {
+module.exports = function createAuthRoutes(limiters = {}) {
   const router = express.Router();
-  const limitMiddleware = authLimiter || ((req, res, next) => next());
+  const noop = (req, res, next) => next();
+  const { loginLimiter, registerLimiter } = limiters || {};
 
-  router.post('/register', limitMiddleware, registerValidation, registerUser);
-  router.post('/login', limitMiddleware, loginValidation, loginUser);
+  router.post('/register', registerLimiter || noop, registerValidation, registerUser);
+  router.post('/login', loginLimiter || noop, loginValidation, loginUser);
   router.get('/me', protect, getMe);
 
   return router;

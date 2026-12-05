@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const User = require('../models/User');
 const InterviewSession = require('../models/InterviewSession');
+const sessionLocks = require('./sessionLocks');
 const { getJwtSecret, getAllowedOrigins } = require('../config/env');
 const {
   getInterviewBotResponse,
@@ -10,14 +11,36 @@ const {
 } = require('./geminiService');
 
 const MAX_HISTORY_MESSAGES = 12;
-const MAX_COVERED_TOPICS = 30;
+const MAX_COVERED_TOPICS = 40;
+const MAX_TOPIC_LENGTH = 140;
 const MAX_MESSAGE_LENGTH = 4000;
 const WARN_STRIKE_THRESHOLD = 2;
 const TERMINATE_STRIKE_THRESHOLD = 4;
 
 /**
- * Build a de-duplicated, oldest-first bounded list (max 30 lines) of topics/questions
- * already asked by the interviewer, without making an extra LLM call.
+ * Extract the core question or prompt from a bot reply (preferring the last sentence ending with '?')
+ * so TOPICS ALREADY COVERED stores the actual topic asked rather than generic feedback.
+ */
+function extractQuestionTopic(botText) {
+  const clean = String(botText || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.startsWith('[CONDUCT WARNING') || clean.startsWith('[INTERVIEW TERMINATED')) {
+    return '';
+  }
+
+  const sentences = clean
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const lastQuestion = [...sentences].reverse().find((s) => s.endsWith('?'));
+  const chosen = lastQuestion || sentences[sentences.length - 1] || clean;
+  return chosen.slice(0, MAX_TOPIC_LENGTH).trim();
+}
+
+/**
+ * Build a de-duplicated, oldest-first bounded list (max 40 lines) of topics/questions
+ * already asked by the interviewer, preserving any legacy lines in existingSummary.
  */
 function buildCoveredTopicsList(transcript, existingSummary = '') {
   const seen = new Set();
@@ -29,7 +52,7 @@ function buildCoveredTopicsList(transcript, existingSummary = '') {
     if (clean.startsWith('[CONDUCT WARNING') || clean.startsWith('[INTERVIEW TERMINATED')) {
       return;
     }
-    const line = clean.slice(0, 100);
+    const line = clean.slice(0, MAX_TOPIC_LENGTH);
     if (!seen.has(line)) {
       seen.add(line);
       topics.push(line);
@@ -47,7 +70,7 @@ function buildCoveredTopicsList(transcript, existingSummary = '') {
     for (const turn of transcript) {
       if (topics.length >= MAX_COVERED_TOPICS) break;
       if (turn.sender === 'bot') {
-        addLine(turn.text);
+        addLine(extractQuestionTopic(turn.text));
       }
     }
   }
@@ -61,8 +84,7 @@ const initSocket = (server, options = {}) => {
   const maxUserMessages = options.maxUserMessages ?? 30;
   const userWindowMs = options.userWindowMs ?? 5 * 60 * 1000;
 
-  // Per-session in-flight lock and per-user rolling rate-limit window
-  const inFlightSessions = new Set();
+  // Per-user rolling rate-limit window across all sockets
   const userMessageTimestamps = new Map();
 
   function checkAndRecordUserLimit(userId) {
@@ -71,12 +93,32 @@ const initSocket = (server, options = {}) => {
     const existing = userMessageTimestamps.get(userId) || [];
     const recent = existing.filter((ts) => ts > cutoff);
     if (recent.length >= maxUserMessages) {
-      userMessageTimestamps.set(userId, recent);
+      if (recent.length === 0) {
+        userMessageTimestamps.delete(userId);
+      } else {
+        userMessageTimestamps.set(userId, recent);
+      }
       return false;
     }
     recent.push(now);
     userMessageTimestamps.set(userId, recent);
     return true;
+  }
+
+  const cleanupInterval = setInterval(() => {
+    const cutoff = Date.now() - userWindowMs;
+    for (const [uid, timestamps] of userMessageTimestamps.entries()) {
+      const recent = timestamps.filter((ts) => ts > cutoff);
+      if (recent.length === 0) {
+        userMessageTimestamps.delete(uid);
+      } else {
+        userMessageTimestamps.set(uid, recent);
+      }
+    }
+  }, userWindowMs);
+
+  if (typeof cleanupInterval.unref === 'function') {
+    cleanupInterval.unref();
   }
 
   const io = new Server(server, {
@@ -86,6 +128,13 @@ const initSocket = (server, options = {}) => {
       credentials: true
     }
   });
+
+  const origClose = io.close.bind(io);
+  io.close = (cb) => {
+    clearInterval(cleanupInterval);
+    userMessageTimestamps.clear();
+    return origClose(cb);
+  };
 
   // Authenticate every socket connection via JWT in handshake.auth.token
   io.use(async (socket, next) => {
@@ -170,15 +219,13 @@ const initSocket = (server, options = {}) => {
         return;
       }
 
-      // Per-session in-flight lock prevents concurrent processing races
-      if (inFlightSessions.has(roomId)) {
+      // Per-session in-flight lock prevents concurrent processing races with chat or /finish
+      if (!sessionLocks.acquire(roomId)) {
         const msg = 'Please wait for the interviewer to respond.';
         socket.emit('bot_error', { message: msg, retryable: true });
         ack?.({ ok: false, error: msg });
         return;
       }
-
-      inFlightSessions.add(roomId);
 
       try {
         // Per-socket throttle (~1 message per second)
@@ -274,7 +321,7 @@ const initSocket = (server, options = {}) => {
           const terminationMsg =
             `[INTERVIEW TERMINATED]: This interview has been terminated after ${TERMINATE_STRIKE_THRESHOLD} consecutive off-topic turns. Your final score is 0/100.`;
 
-          await InterviewSession.findOneAndUpdate(
+          const updatedSession = await InterviewSession.findOneAndUpdate(
             { _id: roomId, status: 'active' },
             {
               $push: {
@@ -293,6 +340,13 @@ const initSocket = (server, options = {}) => {
             },
             { returnDocument: 'after' }
           );
+
+          if (!updatedSession) {
+            io.to(roomId).emit('bot_typing', { isTyping: false });
+            socket.emit('bot_error', { retryable: false, message: 'This interview is being finalized.' });
+            ack?.({ ok: false, error: 'This interview is being finalized.' });
+            return;
+          }
 
           io.to(roomId).emit('bot_typing', { isTyping: false });
           io.to(roomId).emit('new_message', {
@@ -330,7 +384,7 @@ const initSocket = (server, options = {}) => {
           topicsCovered
         );
 
-        await InterviewSession.findOneAndUpdate(
+        const updatedSession = await InterviewSession.findOneAndUpdate(
           { _id: roomId, status: 'active' },
           {
             $push: {
@@ -349,6 +403,13 @@ const initSocket = (server, options = {}) => {
           { returnDocument: 'after' }
         );
 
+        if (!updatedSession) {
+          io.to(roomId).emit('bot_typing', { isTyping: false });
+          socket.emit('bot_error', { retryable: false, message: 'This interview is being finalized.' });
+          ack?.({ ok: false, error: 'This interview is being finalized.' });
+          return;
+        }
+
         io.to(roomId).emit('bot_typing', { isTyping: false });
         io.to(roomId).emit('new_message', {
           sender: 'bot',
@@ -366,7 +427,7 @@ const initSocket = (server, options = {}) => {
         });
         ack?.({ ok: false, error: 'AI unavailable' });
       } finally {
-        inFlightSessions.delete(roomId);
+        sessionLocks.release(roomId);
       }
     });
   });
@@ -376,6 +437,7 @@ const initSocket = (server, options = {}) => {
 
 module.exports = {
   initSocket,
+  extractQuestionTopic,
   buildCoveredTopicsList,
   MAX_HISTORY_MESSAGES,
   MAX_COVERED_TOPICS

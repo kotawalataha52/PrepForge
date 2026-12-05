@@ -35,6 +35,9 @@ function createApp(options = {}) {
   const app = express();
 
   app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS) || 0);
+  if (options.gradingStaleMs !== undefined) {
+    app.locals.gradingStaleMs = options.gradingStaleMs;
+  }
 
   app.use(express.json({ extended: false }));
   app.use(cors({
@@ -47,9 +50,21 @@ function createApp(options = {}) {
     app.use(morgan('dev'));
   }
 
-  const authLimiter = rateLimit({
+  const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: options.authRateLimitMax ?? 10,
+    skipSuccessfulRequests: true,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      success: false,
+      message: 'Too many authentication attempts. Please try again later.'
+    }
+  });
+
+  const registerLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: options.registerRateLimitMax ?? 10,
     standardHeaders: true,
     legacyHeaders: false,
     message: {
@@ -70,7 +85,7 @@ function createApp(options = {}) {
     }
   });
 
-  app.use('/api/auth', createAuthRoutes(authLimiter));
+  app.use('/api/auth', createAuthRoutes({ loginLimiter, registerLimiter }));
   app.use('/api/interview', createInterviewRoutes(aiLimiter));
   app.use('/api/resume', createResumeRoutes(aiLimiter));
 

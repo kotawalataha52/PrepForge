@@ -520,16 +520,16 @@ describe('Phases A-E - Proxy Rate Limiting, Legacy Login, Atomic Finish, Live Co
       assert.equal(historyBlock.includes('Candidate answer 14'), false);
       assert.equal(historyBlock.includes('Candidate answer 15'), true);
 
-      // Verify 30-line cap on buildCoveredTopicsList
+      // Verify 40-line cap on buildCoveredTopicsList
       const manyBotTurns = [];
-      for (let i = 1; i <= 35; i++) {
+      for (let i = 1; i <= 45; i++) {
         manyBotTurns.push({ sender: 'bot', text: `Unique Question ${i}` });
       }
       const bounded = buildCoveredTopicsList(manyBotTurns);
       const lines = bounded.split('\n');
-      assert.equal(lines.length, 30);
+      assert.equal(lines.length, 40);
       assert.equal(lines[0], 'Unique Question 1');
-      assert.equal(lines[29], 'Unique Question 30');
+      assert.equal(lines[39], 'Unique Question 40');
     });
   });
 });

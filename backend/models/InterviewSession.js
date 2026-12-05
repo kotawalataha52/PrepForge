@@ -46,6 +46,9 @@ const InterviewSessionSchema = new Schema({
     type: String,
     enum: ['active', 'terminated']
   },
+  gradingStartedAt: {
+    type: Date
+  },
   transcript: {
     type: [SessionMessageSchema],
     default: []

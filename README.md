@@ -145,10 +145,10 @@ flowchart TB
 ## 🛡️ Security & Reliability
  
 - **Fail-fast secrets & JWT hardening:** `JWT_SECRET` is required at startup (no hardcoded fallback). Tokens default to `7d` expiry (`JWT_EXPIRE` override). `authMiddleware` returns `401` if the user no longer exists.
-- **Input validation & rate limiting:** `express-validator` enforces string types and field constraints on `/api/auth/register` (`password` min 8) and `/api/auth/login` (non-empty `password` up to 128 chars to support legacy accounts, while rejecting NoSQL operator objects like `{"$ne": null}` with `400`). `express-rate-limit` applies IP-keyed limits (`10` req / 15 min) on `/api/auth/login` and `/api/auth/register`, and per-user limits (`30` req / 15 min, keyed by `req.user.id`) only on Gemini-calling routes (`POST /api/interview/upload-resume`, `POST /api/interview/finish`, `POST /api/resume/*`); `GET /api/interview/history` and `GET /api/interview/:id` are not AI-rate-limited. Configure `TRUST_PROXY_HOPS` (e.g. `1` on Render/Railway/Heroku) so client IPs resolve accurately behind reverse proxies.
+- **Input validation & rate limiting:** `express-validator` enforces string types and field constraints on `/api/auth/register` (`password` min 8) and `/api/auth/login` (non-empty `password` up to 128 chars to support legacy accounts, while rejecting NoSQL operator objects like `{"$ne": null}` with `400`). `express-rate-limit` uses separate IP-keyed limiters (`10` req / 15 min): `loginLimiter` sets `skipSuccessfulRequests: true` (so shared IPs are only locked out by failed attempts), while `registerLimiter` counts all requests. AI endpoints apply a per-user `aiLimiter` (`30` req / 15 min, keyed by `req.user.id`) only on Gemini-calling routes (`POST /api/interview/upload-resume`, `POST /api/interview/finish`, `POST /api/resume/*`); `GET /api/interview/history`, `GET /api/interview/stats`, and `GET /api/interview/:id` are not AI-rate-limited. Configure `TRUST_PROXY_HOPS` (e.g. `1` on Render/Railway/Heroku) so client IPs resolve accurately behind reverse proxies.
 - **Generic 5xx responses:** Unhandled `>= 500` errors log server-side and return a generic `'Server error'` without leaking internal messages.
 - **Restricted CORS:** HTTP CORS and Socket.io CORS allow only origins listed in `CLIENT_ORIGIN` (comma-separated).
-- **Atomic server-side interview state:** `InterviewSession` stores resume context, transcript, status (`active` | `grading` | `finished` | `terminated`), covered-topics memory (30-line cap), and consecutive conduct strikes in MongoDB with a 24h TTL index. `/api/interview/finish` accepts only `{ interviewId }`, atomically claims `grading` status (returning `409` on concurrent/duplicate calls and rolling back on failure), enforces ownership (`403`), and enforces a unique sparse index on `Interview.session`.
+- **Atomic server-side interview state:** `InterviewSession` stores resume context, transcript, status (`active` | `grading` | `finished` | `terminated`), `previousStatus`, `gradingStartedAt`, covered-topics memory (40-line cap extracting the actual interviewer question), and consecutive conduct strikes in MongoDB with a 24h TTL index. `/api/interview/finish` accepts only `{ interviewId }`, blocks if a live chat reply is in flight (`sessionLocks`, `409`), atomically claims `grading` status (reclaiming stale `'grading'` sessions older than `GRADING_STALE_MS`, default `120000` ms, and rolling back on failure), enforces ownership (`403`), and enforces a unique sparse index on `Interview.session`.
 - **Authenticated WebSockets & concurrency guards:** `io.use` verifies `socket.handshake.auth.token`; `join_interview` checks session ownership; `chat_message` enforces room membership, active status, a per-session in-flight lock, a 4,000-char limit, a ~1s per-socket throttle, a **40 user-turn cap per session**, and a **30 messages per 5 minutes per-user** rolling limit across all sockets. Transcript updates are atomic (`$push` / `$set`).
 - **Honest AI layer:** Gemini calls authenticate via `x-goog-api-key` headers, share a 30s deadline with 429/5xx backoff across configurable `GEMINI_MODELS` (logging 404 warnings for retired models), enforce `responseSchema` + `zod` validation (retrying once on invalid JSON), and surface failures honestly (`503` on REST without writing to DB; `bot_error` on Socket.io) instead of returning fabricated fallback scores or questions.
 - **Prompt-injection & upload defense:** Untrusted inputs (resume, JD, transcript) are isolated inside `<UNTRUSTED_*>` blocks with anti-injection instructions. Uploaded PDFs are verified against `%PDF` magic bytes in addition to `application/pdf` mimetype.
@@ -168,6 +168,7 @@ flowchart TB
 | `POST` | `/api/interview/upload-resume` | 🔒 JWT | multipart `resume` (PDF ≤ 5 MB) + `role` → `{ interviewId }` |
 | `POST` | `/api/interview/finish` | 🔒 JWT | `{ interviewId }` → atomically claims session, grades server-side transcript, saves `Interview`, marks session finished |
 | `GET` | `/api/interview/history` | 🔒 JWT | paginated past interviews (`?page=1&limit=10`, `limit <= 20`), omitting full `transcript` |
+| `GET` | `/api/interview/stats` | 🔒 JWT | aggregated user stats `{ total, averageScore, bestScore }` across all interviews |
 | `GET` | `/api/interview/:id` | 🔒 JWT | single interview detail including full `transcript` (owner only) |
 | `POST` | `/api/resume/intel` | 🔒 JWT | multipart `resume` (PDF) + `role` → ATS score, missing keywords, improvements |
 | `POST` | `/api/resume/rewrite` | 🔒 JWT | `jobDescription` + resume PDF *or* `rawResumeText` → tailored structured resume |
@@ -218,6 +219,7 @@ JWT_SECRET=<required-strong-secret-at-least-32-chars>
 JWT_EXPIRE=7d                                  # optional, defaults to 7d
 CLIENT_ORIGIN=http://localhost:5173            # optional comma-separated CORS allowlist
 TRUST_PROXY_HOPS=0                             # set to 1 on Render / Railway / Heroku / nginx
+GRADING_STALE_MS=120000                        # optional ms before stale 'grading' sessions can be reclaimed
 GEMINI_API_KEY=<your-gemini-api-key>
 GEMINI_MODELS=gemini-flash-lite-latest,gemini-2.5-flash-lite,gemini-2.5-flash,gemini-2.0-flash-lite,gemini-2.0-flash  # optional comma-separated override
 ```
@@ -240,9 +242,10 @@ cd backend
 npm run lint
 npm test
 
-# Frontend lint & build check
+# Frontend lint, tests (Vitest + React Testing Library) & build check
 cd ../frontend
 npm run lint
+npm test
 npm run build
 ```
  

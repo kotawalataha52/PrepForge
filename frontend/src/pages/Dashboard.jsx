@@ -57,7 +57,7 @@ const Dashboard = () => {
   const [isConfigureModalOpen, setIsConfigureModalOpen] = useState(false);
   const [selectedInterviewForReview, setSelectedInterviewForReview] = useState(null);
   const [interviews, setInterviews] = useState([]);
-  const [totalCount, setTotalCount] = useState(0);
+  const [stats, setStats] = useState({ total: 0, averageScore: 0, bestScore: 0 });
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -79,22 +79,27 @@ const Dashboard = () => {
   };
 
   useEffect(() => {
-    const fetchHistory = async () => {
+    const fetchDashboardData = async () => {
       try {
-        const res = await api.get('/interview/history?page=1&limit=20');
-        const list = res.data?.data || [];
-        const pagination = res.data?.pagination;
+        const [historyRes, statsRes] = await Promise.all([
+          api.get('/interview/history?page=1&limit=20'),
+          api.get('/interview/stats')
+        ]);
+        const list = historyRes.data?.data || [];
+        const pagination = historyRes.data?.pagination;
         setInterviews(list);
-        setTotalCount(pagination?.total ?? list.length);
         setPage(pagination?.page ?? 1);
         setTotalPages(pagination?.totalPages ?? 1);
+        if (statsRes.data?.data) {
+          setStats(statsRes.data.data);
+        }
       } catch (err) {
-        console.error("Failed fetching history", err);
+        console.error("Failed fetching dashboard data", err);
       } finally {
         setLoading(false);
       }
     };
-    fetchHistory();
+    fetchDashboardData();
   }, []);
 
   const handleLoadMore = async () => {
@@ -106,7 +111,6 @@ const Dashboard = () => {
       const list = res.data?.data || [];
       const pagination = res.data?.pagination;
       setInterviews((prev) => [...prev, ...list]);
-      setTotalCount(pagination?.total ?? totalCount);
       setPage(pagination?.page ?? nextPage);
       setTotalPages(pagination?.totalPages ?? totalPages);
     } catch (err) {
@@ -130,16 +134,10 @@ const Dashboard = () => {
     }
   };
 
-  const totalInterviews = totalCount;
-  const completedInterviews = totalCount > 0 ? totalCount : interviews.filter(i => i.score !== undefined && i.score !== null).length;
-
-  const bestScore = interviews.length > 0
-    ? Math.max(...interviews.map(i => i.score || 0))
-    : 0;
-
-  const avgScore = interviews.length > 0
-    ? Math.round(interviews.reduce((acc, cur) => acc + (cur.score || 0), 0) / interviews.length)
-    : 0;
+  const totalInterviews = stats.total;
+  const completedInterviews = stats.total;
+  const bestScore = stats.bestScore;
+  const avgScore = stats.averageScore;
 
   const latestInterview = interviews.length > 0 ? interviews[0] : null;
 
